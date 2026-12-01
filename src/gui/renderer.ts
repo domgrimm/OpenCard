@@ -155,7 +155,7 @@ export function renderGuiFrame(
     renderChatView(state, target);
   }
 
-  if (state.activeView !== 'chat' && state.picker !== null) {
+  if (state.activeView !== 'chat' && state.picker !== null && !state.paste) {
     renderPickerModal(state.picker, state, target);
   }
   if (state.helpOpen) {

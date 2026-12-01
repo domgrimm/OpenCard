@@ -430,7 +430,8 @@ export function mapSdlKeyDownToAction(
   }
 
   // Chords resolve through keymap.ts so bindings live in one table.
-  if (ctrl && !alt && sym >= 0x61 && sym <= 0x7a) {
+  // Ctrl+I/J/M would alias Tab/Enter, so they stay unbound as before.
+  if (ctrl && !alt && sym >= 0x61 && sym <= 0x7a && sym !== 0x69 && sym !== 0x6a && sym !== 0x6d) {
     const action = resolveKeySequence(String.fromCharCode(sym - 0x60), context);
     return action.type === 'unknown' ? null : action;
   }

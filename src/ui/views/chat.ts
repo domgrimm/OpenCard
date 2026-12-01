@@ -360,7 +360,7 @@ export function renderPickerOverlay(
   }
 
   const footerText =
-    cols >= 28 ? '1-9/↵:pick ↑↓:nav Esc:back' : '↵:pick Esc:back';
+    cols >= 32 ? 'Alt+1-9/↵:pick ↑↓:nav Esc:back' : '↵:pick Esc:back';
   const footerLine = truncateAnsi(
     `${ANSI.dim}${footerText}${ANSI.reset}`,
     cols,

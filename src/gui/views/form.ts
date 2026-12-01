@@ -8,12 +8,12 @@ import {
 } from '../../ui/views/form.ts';
 import { computeListScrollOffset } from '../../ui/views/sessions.ts';
 import {
-  drawModalShell,
   drawPixelScrollbar,
   drawTextInputBox,
   type PixelCanvas,
 } from '../canvas.ts';
-import { GUI_THEME } from '../types.ts';
+import { drawBottomSheet, drawHintBar } from '../chrome.ts';
+import { GUI_LAYOUT, GUI_THEME } from '../types.ts';
 
 export { applyFormKeyAction, createFormPromptState, getVisibleFormFields };
 
@@ -27,260 +27,146 @@ function isSelectStringField(
   );
 }
 
-function fieldTypeTag(field: FormField): string {
-  if (field.type === 'boolean') return 'bool';
-  if (field.type === 'multiselect') return 'multi';
-  if (field.type === 'number' || field.type === 'integer') return 'num';
-  if (field.type === 'external') return 'link';
-  if (isSelectStringField(field)) return 'select';
-  return 'text';
+const SHEET_H = 124;
+const ROW_H = 12;
+
+function oneLine(text: string): string {
+  return sanitizeDisplayText(text).replace(/\s*\n+\s*/g, ' ').trim();
+}
+
+interface OptionRow {
+  readonly label: string;
+  readonly checked: boolean;
 }
 
 function drawOptionRows(
   canvas: PixelCanvas,
-  options: readonly FormOption[],
+  rows: readonly OptionRow[],
   optionIndex: number,
   scrollOffset: number,
-  selectedValues: ReadonlySet<string>,
   multiselect: boolean,
   x: number,
   y: number,
   w: number,
   h: number,
 ): void {
-  const rowH = 15;
-  const maxRows = Math.max(1, Math.floor(h / rowH));
-  const count = options.length;
+  const maxRows = Math.max(1, Math.floor((h + 1) / (ROW_H + 1)));
+  const count = rows.length;
   const offset = computeListScrollOffset(optionIndex, scrollOffset, count, maxRows);
-  const needsScroll = count > maxRows;
-  const rowW = needsScroll ? w - 6 : w;
+  const rowW = count > maxRows ? w - 5 : w;
 
   for (let i = offset; i < Math.min(count, offset + maxRows); i++) {
-    const opt = options[i];
-    if (!opt) continue;
-    const ry = y + (i - offset) * rowH;
+    const row = rows[i];
+    if (!row) continue;
+    const ry = y + (i - offset) * (ROW_H + 1);
     const focused = i === optionIndex;
-    const checked = selectedValues.has(opt.value);
-
-    canvas.fillRoundedRect(
-      x,
-      ry,
-      rowW,
-      rowH - 2,
-      2,
-      focused ? GUI_THEME.bgSelected : GUI_THEME.bgInput,
-    );
-    canvas.strokeRoundedRect(
-      x,
-      ry,
-      rowW,
-      rowH - 2,
-      2,
-      focused ? GUI_THEME.borderFocus : GUI_THEME.borderMuted,
-    );
-
-    const boxX = x + 4;
-    const boxY = ry + 3;
+    if (focused) {
+      canvas.fillRoundedRect(x, ry, rowW, ROW_H, 2, GUI_THEME.magentaBg);
+    }
+    const textY = ry + 2;
+    if (i < 9) {
+      canvas.drawText(String(i + 1), x + 3, textY, focused ? GUI_THEME.magenta : GUI_THEME.textDim);
+    }
+    const markX = x + 13;
+    const markColor = row.checked ? GUI_THEME.magenta : GUI_THEME.textDim;
     if (multiselect) {
-      canvas.strokeRect(
-        boxX,
-        boxY,
-        7,
-        7,
-        checked ? GUI_THEME.green : GUI_THEME.textMuted,
-      );
-      if (checked) {
-        canvas.drawIcon('check', boxX, boxY, GUI_THEME.green);
+      canvas.strokeRect(markX, ry + 2, 7, 7, markColor);
+      if (row.checked) {
+        canvas.fillRect(markX + 2, ry + 4, 3, 3, GUI_THEME.magenta);
       }
     } else {
-      canvas.drawText(
-        checked ? '●' : '○',
-        boxX,
-        boxY,
-        checked ? GUI_THEME.accent : GUI_THEME.textMuted,
-      );
+      canvas.drawText(row.checked ? '●' : '○', markX, textY, markColor);
     }
-
-    const numPrefix = i < 9 ? `${i + 1}. ` : '';
-    const label = sanitizeDisplayText(opt.label).replace(/\n+/g, ' ');
-    canvas.drawText(`${numPrefix}${label}`, boxX + 11, boxY, GUI_THEME.text, {
-      maxWidth: Math.max(12, rowW - 18),
+    canvas.drawText(row.label, markX + 11, textY, GUI_THEME.text, {
+      maxWidth: Math.max(12, x + rowW - markX - 14),
     });
   }
 
   drawPixelScrollbar(
     canvas,
-    x + w - 4,
+    x + w - 3,
     y,
-    maxRows * rowH - 2,
+    maxRows * (ROW_H + 1) - 1,
     count,
     maxRows,
     offset,
     GUI_THEME.scrollbarTrack,
     GUI_THEME.magenta,
+    2,
   );
 }
 
-/** Render a crisp 320x170 modal dialog overlay for `FormInfo`. */
+/** Render the `FormInfo` question as a magenta bottom sheet over the current screen. */
 export function renderFormOverlay(
   formState: FormPromptState,
   canvas: PixelCanvas,
 ): void {
-  const modalW = Math.min(296, canvas.width - 12);
-  const modalH = Math.min(144, canvas.height - 14);
-  const modalX = Math.floor((canvas.width - modalW) / 2);
-  const modalY = Math.floor((canvas.height - modalH) / 2);
+  const w = canvas.width;
+  const top = drawBottomSheet(canvas, SHEET_H, GUI_THEME.magenta);
+  const x = 5;
+  const innerW = w - 10;
+  const footerY = canvas.height - GUI_LAYOUT.hintBarH;
 
   const visible = getVisibleFormFields(formState.form, formState.values);
   const total = visible.length;
   const fieldIndex =
     total > 0 ? Math.max(0, Math.min(formState.fieldIndex, total - 1)) : 0;
   const field = visible[fieldIndex];
+  const isLast = total === 0 || fieldIndex >= total - 1;
+  const nextHint = { key: '⏎', label: isLast ? 'submit' : 'next' };
+  const dismiss = { key: 'Esc', label: 'dismiss' };
 
-  const title = sanitizeDisplayText(formState.form.title || 'Form').replace(
-    /\n+/g,
-    ' ',
-  );
-  const stepText = total > 0 ? `[${fieldIndex + 1}/${total}]` : undefined;
-
-  const contentTop = drawModalShell(
-    canvas,
-    { x: modalX, y: modalY, w: modalW, h: modalH },
-    {
-      title: `FORM: ${title}`,
-      overlayColor: GUI_THEME.bgOverlay,
-      bgColor: GUI_THEME.bgElevated,
-      headerColor: GUI_THEME.magentaBg,
-      borderColor: GUI_THEME.magenta,
-      titleColor: GUI_THEME.text,
-      rightLabel: stepText,
-      rightLabelColor: GUI_THEME.magenta,
-      headerHeight: 16,
-    },
-  );
-
-  const innerX = modalX + 8;
-  const innerW = modalW - 16;
-  const footerY = modalY + modalH - 14;
+  // Header: ? Question <form title> ........ N of M
+  let y = top + 4;
+  const heading = '? Question';
+  canvas.drawText(heading, x, y, GUI_THEME.magenta);
+  const stepText = total > 1 ? `${fieldIndex + 1} of ${total}` : '';
+  const stepW = stepText ? canvas.measureText(stepText).width : 0;
+  if (stepText) {
+    canvas.drawText(stepText, x + innerW - stepW, y, GUI_THEME.textMuted);
+  }
+  const titleX = x + canvas.measureText(heading).advanceWidth + 6;
+  canvas.drawText(oneLine(formState.form.title || ''), titleX, y, GUI_THEME.textMuted, {
+    maxWidth: Math.max(12, x + innerW - stepW - 6 - titleX),
+  });
+  y += GUI_LAYOUT.lineStep + 2;
 
   if (!field) {
-    canvas.drawText('No visible fields. Press Enter to submit.', innerX, contentTop + 12, GUI_THEME.textMuted, {
-      maxWidth: innerW,
-    });
-    canvas.drawText('Enter:submit  Esc:cancel', innerX, footerY, GUI_THEME.textDim, {
-      maxWidth: innerW,
-    });
+    canvas.drawText('No questions left to answer.', x, y, GUI_THEME.textMuted, { maxWidth: innerW });
+    drawHintBar(canvas, [nextHint], dismiss, footerY);
     return;
   }
 
-  // Field label + type pill
-  const labelY = contentTop + 5;
-  const tag = fieldTypeTag(field);
-  const tagW = tag.length * 6 + 6;
-  canvas.fillRoundedRect(
-    innerX + innerW - tagW,
-    labelY - 1,
-    tagW,
-    9,
-    2,
-    GUI_THEME.bgHeader,
-  );
-  canvas.strokeRoundedRect(
-    innerX + innerW - tagW,
-    labelY - 1,
-    tagW,
-    9,
-    2,
-    GUI_THEME.border,
-  );
-  canvas.drawText(tag, innerX + innerW - tagW + 3, labelY, GUI_THEME.magenta);
-
-  const reqMark = 'required' in field && field.required ? '*' : '';
-  const fieldLabel = `${sanitizeDisplayText(field.title || field.key).replace(/\n+/g, ' ')}${reqMark}`;
-  canvas.drawText(fieldLabel, innerX, labelY, GUI_THEME.text, {
-    maxWidth: Math.max(20, innerW - tagW - 6),
+  // Question text: field title (+ * when required), up to 2 lines.
+  const reqMark = 'required' in field && field.required ? ' *' : '';
+  const question = `${oneLine(field.title || field.key)}${reqMark}`;
+  const qLines = canvas.wrapTextToWidth(question, innerW).slice(0, 2);
+  qLines.forEach((line, i) => {
+    canvas.drawText(line, x, y + i * GUI_LAYOUT.lineStep, GUI_THEME.text, { maxWidth: innerW });
   });
+  y += qLines.length * GUI_LAYOUT.lineStep + 3;
 
-  // Control area
-  const ctrlY = labelY + 13;
-  const ctrlBottom = formState.error ? footerY - 13 : footerY - 4;
-  const ctrlH = Math.max(18, ctrlBottom - ctrlY);
+  const ctrlBottom = (formState.error ? footerY - 12 : footerY) - 3;
+  const ctrlH = Math.max(ROW_H, ctrlBottom - y);
+  let hints: { key: string; label: string }[];
 
   if (field.type === 'boolean') {
-    const val = Boolean(
-      formState.values[field.key] ?? field.default ?? false,
+    const val = Boolean(formState.values[field.key] ?? field.default ?? false);
+    drawOptionRows(
+      canvas,
+      [
+        { label: 'Yes', checked: val },
+        { label: 'No', checked: !val },
+      ],
+      val ? 0 : 1,
+      0,
+      false,
+      x,
+      y,
+      innerW,
+      ctrlH,
     );
-    const chipW = Math.floor((innerW - 10) / 2);
-    const chipH = 22;
-
-    // Yes checkbox card
-    canvas.fillRoundedRect(
-      innerX,
-      ctrlY + 4,
-      chipW,
-      chipH,
-      3,
-      val ? GUI_THEME.greenBg : GUI_THEME.bgInput,
-    );
-    canvas.strokeRoundedRect(
-      innerX,
-      ctrlY + 4,
-      chipW,
-      chipH,
-      3,
-      val ? GUI_THEME.green : GUI_THEME.border,
-    );
-    canvas.strokeRect(
-      innerX + 8,
-      ctrlY + 11,
-      9,
-      9,
-      val ? GUI_THEME.green : GUI_THEME.textMuted,
-    );
-    if (val) {
-      canvas.drawIcon('check', innerX + 9, ctrlY + 12, GUI_THEME.green);
-    }
-    canvas.drawText(
-      'Yes [y]',
-      innerX + 22,
-      ctrlY + 12,
-      val ? GUI_THEME.green : GUI_THEME.textMuted,
-    );
-
-    // No checkbox card
-    const noX = innerX + chipW + 10;
-    canvas.fillRoundedRect(
-      noX,
-      ctrlY + 4,
-      chipW,
-      chipH,
-      3,
-      !val ? GUI_THEME.redBg : GUI_THEME.bgInput,
-    );
-    canvas.strokeRoundedRect(
-      noX,
-      ctrlY + 4,
-      chipW,
-      chipH,
-      3,
-      !val ? GUI_THEME.red : GUI_THEME.border,
-    );
-    canvas.strokeRect(
-      noX + 8,
-      ctrlY + 11,
-      9,
-      9,
-      !val ? GUI_THEME.red : GUI_THEME.textMuted,
-    );
-    if (!val) {
-      canvas.drawIcon('cross', noX + 9, ctrlY + 12, GUI_THEME.red);
-    }
-    canvas.drawText(
-      'No [n]',
-      noX + 22,
-      ctrlY + 12,
-      !val ? GUI_THEME.red : GUI_THEME.textMuted,
-    );
+    hints = [{ key: 'y/n', label: 'answer' }, nextHint];
   } else if (isSelectStringField(field)) {
     const selected =
       typeof formState.values[field.key] === 'string'
@@ -288,51 +174,47 @@ export function renderFormOverlay(
         : (field.options[formState.optionIndex]?.value ?? '');
     drawOptionRows(
       canvas,
-      field.options,
+      field.options.map((opt) => ({ label: oneLine(opt.label), checked: opt.value === selected })),
       formState.optionIndex,
       formState.optionScrollOffset,
-      new Set(selected ? [selected] : []),
       false,
-      innerX,
-      ctrlY,
+      x,
+      y,
       innerW,
       ctrlH,
     );
+    hints = [{ key: `1-${Math.min(9, field.options.length)}`, label: 'pick' }, nextHint];
   } else if (field.type === 'multiselect') {
     const raw = formState.values[field.key];
     const selectedSet = new Set(Array.isArray(raw) ? raw : []);
     drawOptionRows(
       canvas,
-      field.options,
+      field.options.map((opt) => ({ label: oneLine(opt.label), checked: selectedSet.has(opt.value) })),
       formState.optionIndex,
       formState.optionScrollOffset,
-      selectedSet,
       true,
-      innerX,
-      ctrlY,
+      x,
+      y,
       innerW,
       ctrlH,
     );
+    hints = [{ key: 'Spc', label: 'toggle' }, nextHint];
   } else if (field.type === 'external') {
-    canvas.fillRoundedRect(innerX, ctrlY + 2, innerW, 20, 2, GUI_THEME.bgInput);
-    canvas.strokeRoundedRect(innerX, ctrlY + 2, innerW, 20, 2, GUI_THEME.border);
-    canvas.drawText(
-      sanitizeDisplayText(field.url),
-      innerX + 5,
-      ctrlY + 8,
-      GUI_THEME.accent,
-      { maxWidth: innerW - 10 },
-    );
+    canvas.drawText(sanitizeDisplayText(field.url), x, y, GUI_THEME.accent, { maxWidth: innerW });
+    canvas.drawText('Open this link on another device.', x, y + GUI_LAYOUT.lineStep + 1, GUI_THEME.textMuted, {
+      maxWidth: innerW,
+    });
+    hints = [nextHint];
   } else {
     const placeholder =
       field.type === 'string'
         ? field.placeholder
         : field.type === 'integer'
-          ? 'Enter integer...'
-          : 'Enter number...';
+          ? 'Type a whole number'
+          : 'Type a number';
     drawTextInputBox(
       canvas,
-      { x: innerX, y: ctrlY + 4, w: innerW, h: 18 },
+      { x, y, w: innerW, h: 14 },
       {
         text: formState.editingText,
         cursor: formState.editingCursor,
@@ -343,47 +225,28 @@ export function renderFormOverlay(
         textColor: GUI_THEME.text,
         placeholderColor: GUI_THEME.textDim,
         cursorColor: GUI_THEME.accent,
-        prefix: '> ',
+        prefix: '› ',
         prefixColor: GUI_THEME.accent,
         placeholder,
       },
     );
-
     if (field.type === 'number' || field.type === 'integer') {
       const bounds: string[] = [];
-      if (typeof field.minimum === 'number') bounds.push(`min:${field.minimum}`);
-      if (typeof field.maximum === 'number') bounds.push(`max:${field.maximum}`);
+      if (typeof field.minimum === 'number') bounds.push(`min ${field.minimum}`);
+      if (typeof field.maximum === 'number') bounds.push(`max ${field.maximum}`);
       if (bounds.length > 0) {
-        canvas.drawText(
-          bounds.join('  '),
-          innerX + 2,
-          ctrlY + 27,
-          GUI_THEME.textDim,
-          { maxWidth: innerW - 4 },
-        );
+        canvas.drawText(bounds.join(' · '), x + 2, y + 17, GUI_THEME.textDim, { maxWidth: innerW - 4 });
       }
     }
+    hints = [nextHint, { key: 'Tab', label: 'skip' }];
   }
 
-  if (formState.error) {
-    canvas.drawText(
-      `! ${sanitizeDisplayText(formState.error)}`,
-      innerX,
-      footerY - 11,
-      GUI_THEME.red,
-      { maxWidth: innerW },
-    );
+  if (formState.submitting) {
+    canvas.fillRect(x, footerY - 12, innerW, 11, GUI_THEME.bgElevated);
+    canvas.drawText('◐ Sending your answer…', x, footerY - 11, GUI_THEME.accent, { maxWidth: innerW });
+  } else if (formState.error) {
+    canvas.drawText(`✗ ${oneLine(formState.error)}`, x, footerY - 11, GUI_THEME.red, { maxWidth: innerW });
   }
 
-  const isLast = total === 0 || fieldIndex >= total - 1;
-  const footerHint = formState.submitting
-    ? 'Submitting form...'
-    : field.type === 'boolean'
-      ? `y/n/Space:toggle  Enter:${isLast ? 'submit' : 'next'}  Esc:cancel`
-      : field.type === 'multiselect'
-        ? `Space:toggle  Enter:${isLast ? 'submit' : 'next'}  Esc:cancel`
-        : `Enter:${isLast ? 'submit' : 'next'}  Tab:skip  Esc:cancel`;
-  canvas.drawText(footerHint, innerX, footerY, GUI_THEME.textMuted, {
-    maxWidth: innerW,
-  });
+  drawHintBar(canvas, hints, dismiss, footerY);
 }

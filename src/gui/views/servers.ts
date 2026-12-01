@@ -11,7 +11,8 @@ export function renderServersView(state: GuiState, canvas: PixelCanvas): void {
   canvas.drawText('OpenCard', 4, STATUS_TEXT_Y, GUI_THEME.accent);
   const profiles = state.connect.profiles;
   const selected = state.connect.selectedProfileIndex;
-  profiles.forEach((p, i) => {
+  const maxRows = Math.floor((canvas.height - 13 - top - 4) / 14);
+  profiles.slice(0, maxRows).forEach((p, i) => {
     const y = top + 4 + i * 14;
     if (i === selected) {
       drawSelectedRow(canvas, 0, y - 2, canvas.width, 12);
