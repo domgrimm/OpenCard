@@ -33,10 +33,8 @@ export function applyServersKeyAction(
   const onProfile = sel < count;
 
   if (state.confirmDelete) {
-    const confirmed =
-      action.type === 'delete_item' ||
-      action.type === 'submit' ||
-      (action.type === 'input' && (action.text === 'y' || action.text === 'Y'));
+    // Only the shown key confirms; a habitual ⏎ must never delete.
+    const confirmed = action.type === 'input' && (action.text === 'y' || action.text === 'Y');
     const next = { ...state, confirmDelete: false };
     return confirmed ? { state: next, command: 'delete' } : { state: next };
   }

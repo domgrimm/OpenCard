@@ -1243,6 +1243,24 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
         `Basic ${Buffer.from('opencode:local-pass-123').toString('base64')}`,
       );
 
+      // Renaming the default server with a new password keeps it default and drops the old token file
+      await app.dispatchKeyAction({ type: 'switch_server' });
+      await app.dispatchKeyAction({ type: 'edit_item' });
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // authMethod
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // secret
+      await app.dispatchKeyAction({ type: 'input', text: 'pi-pass' });
+      await app.dispatchKeyAction({ type: 'submit' });
+      await app.dispatchKeyAction({ type: 'clear_line' });
+      await app.dispatchKeyAction({ type: 'input', text: 'pi' });
+      await app.dispatchKeyAction({ type: 'submit' });
+      await flushMicrotasks();
+      assert.equal(app.getState().view, 'sessions');
+      const renamed = loadProfiles({ path: profilesPath });
+      assert.equal(renamed.profiles.local, undefined);
+      assert.equal(renamed.defaultProfile, 'pi');
+      assert.equal(fs.existsSync(localTokenFile), false);
+      assert.equal(fs.readFileSync(path.join(tokensDir, 'pi.token'), 'utf8').trim(), 'pi-pass');
+
       await app.stop();
       await app.done;
     } finally {
@@ -1266,6 +1284,11 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
       assert.equal(app.getState().view, 'servers');
       assert.match(app.getState().connect.errorMessage ?? '', /local: 401 Unauthorized/);
       assert.equal(app.getState().connect.busy, false);
+      // Moving the selection clears the error banner and the red status.
+      await app.dispatchKeyAction({ type: 'nav_down' });
+      assert.equal(app.getState().connect.errorMessage, undefined);
+      assert.equal(app.getState().connectionError, undefined);
+      assert.equal(app.getState().connection, 'disconnected');
       await app.stop();
       await app.done;
 

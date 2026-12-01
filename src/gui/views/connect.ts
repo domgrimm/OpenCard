@@ -498,10 +498,10 @@ function applyMethodStep(state: ConnectViewState, action: KeyAction): ConnectAct
         ? state.profiles.find((p) => p.name === state.editingName)
         : undefined;
       let next: ConnectViewState;
-      if (editing && methodForKind(editing.profile.kind) === method) {
-        next = prefillFromProfile(state, editing, 2);
-      } else if (state.kind === methodInfo(method).kind) {
+      if (state.kind === methodInfo(method).kind) {
         next = { ...state, errorMessage: undefined };
+      } else if (editing && methodForKind(editing.profile.kind) === method) {
+        next = prefillFromProfile(state, editing, 2);
       } else {
         next = applyMethodDefaults(state, method);
       }
@@ -709,8 +709,11 @@ export function buildProfileFromConnectState(
   const existing = getEditedProfile(state);
   const isPairCode = state.authMethod === 'pair-code';
 
-  const tokenRef: AuthRef =
-    state.authMethod === 'none'
+  // Re-saving a paired server without a new code keeps whatever auth it already had.
+  const keepExisting = isPairCode && !tokenFile && existing?.tokenRef !== undefined;
+  const tokenRef: AuthRef = keepExisting
+    ? { ...existing!.tokenRef! }
+    : state.authMethod === 'none'
       ? { kind: 'none' }
       : buildAuthRef(
           state.authMethod === 'basic' ? 'basic' : 'bearer',

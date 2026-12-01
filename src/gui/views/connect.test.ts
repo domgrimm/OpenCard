@@ -9,6 +9,7 @@ import {
   applyConnectKeyAction,
   beginAddWizard,
   beginEditWizard,
+  buildProfileFromConnectState,
   createConnectViewState,
   enterTestStep,
   formatPairCodeRows,
@@ -142,8 +143,29 @@ describe('connect wizard reducer', () => {
     assert.equal(back.step, 2);
     assert.equal(back.focus, 'port');
     // Going back to step 1 and re-choosing the same method keeps the edit's fields.
-    const again = run(back, { type: 'back' }, { type: 'submit' });
-    assert.equal(again.port, '4097');
+    const edited = run(back, { type: 'backspace' }, { type: 'input', text: '9' });
+    assert.equal(edited.port, '4099');
+    const again = run(edited, { type: 'back' }, { type: 'submit' });
+    assert.equal(again.port, '4099');
+  });
+
+  it('re-saving a paired server without a new code keeps its existing (basic) auth', () => {
+    const tunnel: ProfileSummary = {
+      name: 'tunnel',
+      profile: {
+        kind: 'opentunnel',
+        baseUrl: 'https://x.opentunnel.xyz',
+        tokenRef: { kind: 'basic', env: 'OPENCODE_PASSWORD', username: 'opencode' },
+      },
+      isDefault: true,
+    };
+    const s = beginEditWizard(createConnectViewState([tunnel]), 0);
+    assert.equal(s.method, 'pair');
+    assert.deepEqual(buildProfileFromConnectState(s).profile.tokenRef, tunnel.profile.tokenRef);
+    assert.deepEqual(buildProfileFromConnectState(s, '/t/tunnel.token').profile.tokenRef, {
+      kind: 'bearer',
+      file: '/t/tunnel.token',
+    });
   });
 });
 
@@ -160,6 +182,9 @@ describe('servers list', () => {
     assert.equal(applyServersKeyAction(s, { type: 'edit_item' }).command, 'edit');
     s = applyServersKeyAction(s, { type: 'delete_item' }).state;
     assert.equal(s.confirmDelete, true);
+    const enter = applyServersKeyAction(s, { type: 'submit' });
+    assert.equal(enter.command, undefined);
+    assert.equal(enter.state.confirmDelete, false);
     const kept = applyServersKeyAction(s, { type: 'back' });
     assert.equal(kept.command, undefined);
     assert.equal(kept.state.confirmDelete, false);

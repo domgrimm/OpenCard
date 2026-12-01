@@ -67,6 +67,7 @@ import {
   PROFILES_ENV_VAR,
   TOKENS_DIR_NAME,
   createDefaultProfilesConfig,
+  defaultTokenFilePath,
   deleteProfile,
   getAutoOpenProfile,
   listProfiles,
@@ -1133,13 +1134,19 @@ function formatServersTuiLines(
   connect: ConnectViewState,
   connection: ConnectionState,
   connectionError: string | undefined,
-  cols: number,
+  size: TerminalSize,
   nowMs: number = Date.now(),
 ): string[] {
+  const { cols, rows } = size;
   const state = connect.busy ? 'connecting' : connection === 'error' ? 'error' : 'offline';
   const lines = [`OpenCard  ${state}`, `Servers (${connect.profiles.length} saved)`];
-  connect.profiles.forEach((p, i) => {
-    const selected = i === connect.selectedProfileIndex;
+  const count = connect.profiles.length;
+  // Header 2 + add row + banner + footer = 5 lines; each server takes 2.
+  const visible = Math.max(1, Math.floor((rows - 5) / 2));
+  const sel = Math.min(connect.selectedProfileIndex, count);
+  const offset = Math.max(0, Math.min(sel, count - 1) - visible + 1);
+  connect.profiles.slice(offset, offset + visible).forEach((p, j) => {
+    const selected = offset + j === connect.selectedProfileIndex;
     lines.push(tuiMark(selected, `${sanitizeDisplayText(p.name)} [${p.profile.kind}]`));
     lines.push(`    ${formatServerDetails(p, nowMs)}`);
   });
@@ -1443,7 +1450,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       const size = renderer.getSize(options.terminalSize);
       const lines =
         state.activeView === 'servers'
-          ? formatServersTuiLines(state.connect, state.connection, state.connectionError, size.cols)
+          ? formatServersTuiLines(state.connect, state.connection, state.connectionError, size)
           : formatConnectTuiLines(state.connect, size.cols);
       tuiConnectPrevLines = writeFrame(
         stdout,
@@ -1686,6 +1693,8 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
 
   function showServersList(selectedName?: string): void {
     pairedToken = undefined;
+    connection = 'disconnected';
+    connectionError = undefined;
     connectState = createConnectViewState(listProfiles(profilesConfig), selectedName);
     view = 'servers';
     tuiConnectPrevLines = undefined;
@@ -1756,9 +1765,15 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   /** Connect to the saved profile at `index` from the servers list (or the boot countdown). */
   async function connectSavedProfile(index: number): Promise<void> {
     const summary = connectState.profiles[index];
-    if (!summary) return;
-    const auth = resolveProfileAuth(summary.profile, env, homeDir);
-    if (!auth.resolved) {
+    if (!summary || view !== 'servers') return;
+    let resolved: boolean;
+    try {
+      resolved = resolveProfileAuth(summary.profile, env, homeDir).resolved;
+    } catch (err) {
+      failConnect(err, summary.name);
+      return;
+    }
+    if (!resolved) {
       connectState = {
         ...beginEditWizard(connectState, index),
         errorMessage:
@@ -1782,7 +1797,10 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         makeClient: options.makeClient,
       });
       const info = await nextClient.server.info();
-      if (stopped || view !== 'servers') return;
+      if (stopped || view !== 'servers') {
+        connectState = { ...connectState, busy: false };
+        return;
+      }
       markProfileUsed(summary.name);
       await activateConnectedClient(
         nextClient,
@@ -1791,7 +1809,10 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         info?.version ? `v${info.version}` : undefined,
       );
     } catch (err) {
-      if (stopped || view !== 'servers') return;
+      if (stopped || view !== 'servers') {
+        connectState = { ...connectState, busy: false };
+        return;
+      }
       failConnect(err, summary.name);
     }
   }
@@ -1801,6 +1822,9 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     setConnectBusy(connectState.method === 'pair' ? 'Pairing…' : 'Testing…');
     try {
       const { baseUrl } = validateConnectInputs(connectState);
+      if ((connectState.method === 'ssh' || connectState.method === 'local') && !connectState.port) {
+        throw new Error('Enter the local port');
+      }
       const existing = getEditedProfile(connectState);
       const enteredSecret = connectState.secret.replace(/[\r\n]+$/, '');
       if (/[\r\n\0]/.test(enteredSecret)) {
@@ -1947,12 +1971,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         throw new Error('Pairing expired: go back and pair again');
       }
       const tokenFilePath = secret
-        ? writeProfileTokenFile(name, secret, {
-            profilesPath: resolvedProfilesPath,
-            env,
-            cwd,
-            homeDir,
-          })
+        ? defaultTokenFilePath(name, resolvedProfilesPath, env, cwd, homeDir)
         : undefined;
 
       const built = buildProfileFromConnectState(
@@ -1966,12 +1985,12 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         savedProfile,
         profilesConfig.defaultProfile === undefined,
       );
-      if (editingName && editingName !== name && editingName in nextConfig.profiles) {
-        const wasBoot = nextConfig.openOnBoot === editingName;
+      const renamedFrom =
+        editingName && editingName !== name ? nextConfig.profiles[editingName] : undefined;
+      if (editingName && renamedFrom) {
+        const wasDefault = nextConfig.defaultProfile === editingName;
         nextConfig = deleteProfile(nextConfig, editingName);
-        if (nextConfig.defaultProfile === undefined || wasBoot) {
-          nextConfig = setOpenOnBoot(nextConfig, nextConfig.openOnBoot);
-        }
+        if (wasDefault) nextConfig = { ...nextConfig, defaultProfile: name };
       }
       const bootName = connectState.openOnBoot
         ? name
@@ -1979,8 +1998,25 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
           ? undefined
           : nextConfig.openOnBoot;
       nextConfig = setOpenOnBoot(nextConfig, bootName);
-      saveProfiles(nextConfig, { path: resolvedProfilesPath, env, cwd });
+
+      // Validate everything first so a failed save never leaves an unreferenced secret behind.
+      const tokenPreexisted = tokenFilePath ? fs.existsSync(tokenFilePath) : true;
+      if (secret) {
+        writeProfileTokenFile(name, secret, {
+          profilesPath: resolvedProfilesPath,
+          env,
+          cwd,
+          homeDir,
+        });
+      }
+      try {
+        saveProfiles(nextConfig, { path: resolvedProfilesPath, env, cwd });
+      } catch (err) {
+        if (tokenFilePath && !tokenPreexisted) fs.rmSync(tokenFilePath, { force: true });
+        throw err;
+      }
       profilesConfig = nextConfig;
+      removeOwnedTokenFile(renamedFrom, nextConfig);
 
       const nextClient = createOpenCardClient({
         profile: savedProfile,
@@ -2073,6 +2109,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       autoOpenTimer = undefined;
       if (stopped || !connectState.autoOpen) return;
       cancelAutoOpen();
+      // A key queued before the timer fired may have left the list; then stay put.
       actionChain = actionChain.then(
         () => connectSavedProfile(index),
         () => connectSavedProfile(index),
@@ -2086,6 +2123,10 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       return;
     }
     const res = applyServersKeyAction(connectState, action);
+    if (res.state.errorMessage === undefined && connectState.errorMessage !== undefined) {
+      connection = 'disconnected';
+      connectionError = undefined;
+    }
     connectState = res.state;
     switch (res.command) {
       case 'connect':
