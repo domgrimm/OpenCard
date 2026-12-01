@@ -12,7 +12,12 @@ import type {
   SessionSyncState,
 } from './client.ts';
 import { createMemoryBackend } from './gui/backend.ts';
-import { createOpenCardApp, type StdinStreamLike, type StdoutStreamLike } from './main.ts';
+import {
+  createOpenCardApp,
+  mapSessionSyncToChatState,
+  type StdinStreamLike,
+  type StdoutStreamLike,
+} from './main.ts';
 
 class Stdin extends EventEmitter implements StdinStreamLike {
   readonly isTTY = false;
@@ -148,6 +153,24 @@ describe('work screens: sessions, chat, picker, help handlers', () => {
     await app.stop();
   });
 
+  it('keeps the highlighted session when a waiting session re-sorts above it', async () => {
+    const { app, emit } = harness();
+    await app.start();
+    // Order: s3 (waiting), s1, s2. Open s2 so it is the live session, go back, highlight s1.
+    await app.dispatchKeyAction({ type: 'select_option', index: 2 });
+    await app.dispatchKeyAction({ type: 'session_list' });
+    await app.dispatchKeyAction({ type: 'nav_up' });
+    assert.equal(app.getState().sessions.items[app.getState().sessions.selectedIndex]?.session.id, 's1');
+    // s2 now waits on a permission and sorts above s1.
+    emit({
+      pendingPermissions: [{ id: 'p2', sessionID: 's2', action: 'edit', resources: [] } as PermissionRequest],
+    });
+    const st = app.getState().sessions;
+    assert.deepEqual(st.items.map((it) => it.session.id), ['s2', 's3', 's1']);
+    assert.equal(st.items[st.selectedIndex]?.session.id, 's1');
+    await app.stop();
+  });
+
   it('opens the keys overlay with help and closes it on any key without acting', async () => {
     const { app } = harness();
     await app.start();
@@ -203,5 +226,29 @@ describe('work screens: sessions, chat, picker, help handlers', () => {
     assert.equal(app.getState().picker, null);
     assert.deepEqual(calls.switchModels, ['gpt-5']);
     await app.stop();
+  });
+
+  it('seeds the RUN timer from the server busy stamp and keeps it across retry', () => {
+    const base = harness().app.getState().chat;
+    const sync = {
+      sessionID: 's1',
+      connectionPhase: 'connected' as const,
+      reconnectAttempt: 0,
+      messages: [],
+      pendingPermissions: [],
+      pendingForms: [],
+    };
+    const info = { ...session('s1', 'x'), time: { created: 1, updated: 2, busy: 1_000_000, idle: 500 } } as SessionInfo;
+    const busy = mapSessionSyncToChatState({ ...sync, status: { type: 'busy' } }, base, { session: info, nowMs: 9e12 });
+    assert.equal(busy.runStartedAt, 1_000_000_000);
+    const retry = mapSessionSyncToChatState(
+      { ...sync, status: { type: 'retry', attempt: 1, message: 'x', next: 0 } },
+      busy,
+      { nowMs: 9e12 },
+    );
+    assert.equal(retry.runStartedAt, 1_000_000_000);
+    const again = mapSessionSyncToChatState({ ...sync, status: { type: 'busy' } }, retry, { nowMs: 9e12 });
+    assert.equal(again.runStartedAt, 1_000_000_000);
+    assert.equal(mapSessionSyncToChatState({ ...sync, status: { type: 'idle' } }, again).runStartedAt, undefined);
   });
 });

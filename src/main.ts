@@ -897,8 +897,19 @@ export function mapSessionSyncToChatState(
   },
 ): ChatViewState {
   const isBusy = syncState.status.type === 'busy';
-  const runStartedAt = isBusy
-    ? (prevChat.status.type === 'busy' ? prevChat.runStartedAt : undefined) ??
+  const inRun = isBusy || syncState.status.type === 'retry';
+  const busyAt = context?.session?.time.busy;
+  const idleAt = context?.session?.time.idle;
+  // Server's busy stamp (s or ms) only counts while the listed session was still running.
+  const serverRunStart =
+    busyAt !== undefined && (idleAt === undefined || busyAt > idleAt)
+      ? busyAt < 1e12
+        ? busyAt * 1000
+        : busyAt
+      : undefined;
+  const runStartedAt = inRun
+    ? (prevChat.status.type !== 'idle' ? prevChat.runStartedAt : undefined) ??
+      serverRunStart ??
       context?.nowMs ??
       Date.now()
     : undefined;
@@ -1284,6 +1295,8 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   let helpOpen = false;
   let sessionFilter = '';
   let sessionFiltering = false;
+  // Selection follows a session id because waiting sessions re-sort to the top live.
+  let sessionSelectedId: string | undefined;
   // Pending permission/form per session from one-shot lists on navigation (never polled).
   let pendingBySession = new Map<string, { kind: 'permission' | 'form'; label: string; count: number }>();
   let tickTimer: ReturnType<typeof setInterval> | undefined;
@@ -1343,6 +1356,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         };
       }
       const pending = pendingBySession.get(session.id);
+      // shortcut: running inferred from time.busy > time.idle at list time; switch to a session-status endpoint if one lands in openapi.json.
       const { busy, idle } = session.time;
       return {
         session,
@@ -1354,6 +1368,19 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     return orderSessionItems(items, sessionFilter);
   }
 
+  function syncSessionSelection(visible: SessionListItem[]): SessionListItem[] {
+    if (sessionSelectedId !== undefined) {
+      const idx = visible.findIndex((it) => it.session.id === sessionSelectedId);
+      if (idx >= 0) sessionSelectedIndex = idx;
+    }
+    if (sessionSelectedIndex >= visible.length) {
+      sessionSelectedIndex = Math.max(0, visible.length - 1);
+    }
+    sessionSelectedId = visible[sessionSelectedIndex]?.session.id;
+    return visible;
+  }
+
+  // shortcut: pending lists are scoped to workingDir while session.list() is not; widen once the API lists pending across locations.
   async function refreshPendingIndex(targetClient: OpenCardClient): Promise<void> {
     const location = { location: { directory: workingDir } };
     const [perms, forms] = await Promise.allSettled([
@@ -1408,7 +1435,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         ...(activeProfileTarget !== undefined
           ? { profileTarget: activeProfileTarget }
           : {}),
-        items: buildSessionListItems(),
+        items: syncSessionSelection(buildSessionListItems()),
         selectedIndex: sessionSelectedIndex,
         scrollOffset: sessionScrollOffset,
         loading: sessionsLoading,
@@ -1591,6 +1618,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         : syncState.lastError?.message;
 
     reconcilePendingPrompts(syncState);
+    pendingBySession.delete(syncState.sessionID);
 
     chatState = mapSessionSyncToChatState(syncState, chatState, {
       session: getActiveSessionInfo(),
@@ -1623,6 +1651,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     overrideAgentLabel = undefined;
     sessionsData = [];
     sessionSelectedIndex = 0;
+    sessionSelectedId = undefined;
     sessionScrollOffset = 0;
     sessionsLoading = false;
     sessionsError = undefined;
@@ -1991,6 +2020,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       connectState = createConnectViewState(listProfiles(profilesConfig), name);
       sessionsData = [];
       sessionSelectedIndex = 0;
+      sessionSelectedId = undefined;
       sessionScrollOffset = 0;
       sessionsLoading = true;
       sessionsError = undefined;
@@ -2167,16 +2197,10 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       if (stopped || activeClient !== currentClient) return;
       sessionsData = [...res.data];
       sessionsError = undefined;
-      const visible = buildSessionListItems();
-      if (activeSessionId) {
-        const idx = visible.findIndex((it) => it.session.id === activeSessionId);
-        if (idx >= 0) {
-          sessionSelectedIndex = idx;
-        }
+      if (activeSessionId && sessionsData.some((s) => s.id === activeSessionId)) {
+        sessionSelectedId = activeSessionId;
       }
-      if (sessionSelectedIndex >= visible.length) {
-        sessionSelectedIndex = Math.max(0, visible.length - 1);
-      }
+      syncSessionSelection(buildSessionListItems());
     } catch (err) {
       if (stopped || activeClient !== currentClient) return;
       sessionsError = getErrorMessage(err);
@@ -2194,6 +2218,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       sessionsError = undefined;
       sessionsData = [created, ...sessionsData.filter((s) => s.id !== created.id)];
       sessionSelectedIndex = 0;
+      sessionSelectedId = created.id;
       sessionScrollOffset = 0;
       await openSession(created.id, created);
     } catch (err) {
@@ -2539,7 +2564,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     }
     const filter = pickerState.filter ?? '';
     const editedFilter = editPromptBuffer(filter, filter.length, action);
-    if (editedFilter && action.type !== 'newline') {
+    if (editedFilter && action.type !== 'newline' && editedFilter.text !== filter) {
       applyPickerFilter(editedFilter.text.replace(/\n/g, ''));
       render();
       return;
@@ -2592,8 +2617,10 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     }
   }
 
-  function moveSessionSelection(index: number, count: number): void {
+  function moveSessionSelection(index: number, visible: readonly SessionListItem[]): void {
+    const count = visible.length;
     sessionSelectedIndex = Math.max(0, Math.min(count - 1, index));
+    sessionSelectedId = visible[sessionSelectedIndex]?.session.id;
     sessionScrollOffset = computeListScrollOffset(
       sessionSelectedIndex,
       sessionScrollOffset,
@@ -2603,28 +2630,28 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   }
 
   async function handleSessionsAction(action: KeyAction): Promise<void> {
-    const visible = buildSessionListItems();
+    const visible = syncSessionSelection(buildSessionListItems());
     const count = visible.length;
 
     switch (action.type) {
       case 'nav_up':
       case 'scroll_up': {
         if (count === 0) return;
-        moveSessionSelection(sessionSelectedIndex - 1, count);
+        moveSessionSelection(sessionSelectedIndex - 1, visible);
         render();
         return;
       }
       case 'nav_down':
       case 'scroll_down': {
         if (count === 0) return;
-        moveSessionSelection(sessionSelectedIndex + 1, count);
+        moveSessionSelection(sessionSelectedIndex + 1, visible);
         render();
         return;
       }
       case 'select_option': {
         const target = visible[action.index]?.session;
         if (!target) return;
-        moveSessionSelection(action.index, count);
+        moveSessionSelection(action.index, visible);
         await openSession(target.id, target);
         return;
       }
@@ -2644,6 +2671,8 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         await createAndOpenSession();
         return;
       case 'filter':
+        // shortcut: --display tui doesn't draw the filter line, so `/` is GUI-only; add it to src/ui/views/sessions.ts to enable.
+        if (!displayBackend) return;
         sessionFiltering = true;
         render();
         return;
@@ -2658,7 +2687,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       case 'back':
         if (sessionFilter) {
           sessionFilter = '';
-          moveSessionSelection(0, sessionsData.length);
+          moveSessionSelection(0, buildSessionListItems());
           render();
           return;
         }
@@ -2679,7 +2708,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       case 'interrupt':
         sessionFiltering = false;
         sessionFilter = '';
-        moveSessionSelection(0, sessionsData.length);
+        moveSessionSelection(0, buildSessionListItems());
         render();
         return;
       case 'submit':
@@ -2699,7 +2728,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         const edited = editPromptBuffer(sessionFilter, sessionFilter.length, action);
         if (!edited) return;
         sessionFilter = edited.text;
-        moveSessionSelection(0, buildSessionListItems().length);
+        moveSessionSelection(0, buildSessionListItems());
         render();
       }
     }

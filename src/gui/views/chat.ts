@@ -400,10 +400,20 @@ export function layoutComposer(text: string, cursor: number, cols: number): Comp
   for (let i = 0; i < starts.length; i++) {
     if ((starts[i] ?? 0) <= c) cursorLine = i;
   }
-  const cursorCol = Math.min(
+  let cursorCol = Math.min(
     c - (starts[cursorLine] ?? 0),
     Array.from(lines[cursorLine] ?? '').length,
   );
+  if (cursorCol >= width) {
+    // A full line leaves no cell for the cursor: open a new line at the end, else sit on the last cell.
+    if (cursorLine === lines.length - 1) {
+      lines.push('');
+      cursorLine += 1;
+      cursorCol = 0;
+    } else {
+      cursorCol = width - 1;
+    }
+  }
   return { lines, cursorLine, cursorCol };
 }
 
@@ -487,11 +497,15 @@ function drawInputRow(state: GuiState, canvas: PixelCanvas, lost: boolean): numb
   let rightText: string | undefined;
   let body: string;
   let bodyColor: number;
+  let draftCursorCol: number | undefined;
   if (lost) {
-    const draft = chat.input.text.split('\n').filter((l) => l.trim()).pop() ?? '';
-    body = oneLine(draft);
     bodyColor = GUI_THEME.textMuted;
     if (chat.input.text.trim().length > 0) rightText = 'draft kept';
+    const reserve = rightText ? canvas.measureText(rightText).width + 6 : 0;
+    const cols = Math.floor((w - 14 - 4 - reserve + 1) / CELL_WIDTH);
+    const layout = layoutComposer(chat.input.text, chat.input.cursor, cols);
+    body = layout.lines[layout.cursorLine] ?? '';
+    draftCursorCol = layout.cursorCol;
   } else if (chat.status.type === 'busy') {
     body = 'type to queue a follow-up';
     bodyColor = GUI_THEME.textDim;
@@ -511,6 +525,9 @@ function drawInputRow(state: GuiState, canvas: PixelCanvas, lost: boolean): numb
     canvas.drawText(rightText, w - 4 - rightW, textY, GUI_THEME.textDim);
   }
   canvas.drawText(body, 14, textY, bodyColor, { maxWidth: w - 14 - 4 - (rightW ? rightW + 6 : 0) });
+  if (draftCursorCol !== undefined) {
+    canvas.fillRect(14 + draftCursorCol * CELL_WIDTH, textY - 1, 2, 9, GUI_THEME.textDim);
+  }
   return top;
 }
 

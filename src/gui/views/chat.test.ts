@@ -27,6 +27,8 @@ test('layoutComposer word-wraps and tracks the cursor line/col', () => {
   assert.equal(layout.cursorLine, 3);
   assert.equal(layout.cursorCol, 10);
   assert.deepEqual(layoutComposer('', 0, 10), { lines: [''], cursorLine: 0, cursorCol: 0 });
+  // A full line with the cursor at its end opens a fresh line instead of overflowing.
+  assert.deepEqual(layoutComposer('abcd', 4, 4), { lines: ['abcd', ''], cursorLine: 1, cursorCol: 0 });
   // Cursor right after a soft-wrap space lands at the start of the next line.
   assert.deepEqual(
     { line: layoutComposer(text, 11, 12).cursorLine, col: layoutComposer(text, 11, 12).cursorCol },
