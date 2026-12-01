@@ -41,7 +41,27 @@ export interface ConnectViewState {
   readonly busy: boolean;
 }
 
-export type GuiView = 'connect' | 'sessions' | 'chat';
+export type GuiView = 'servers' | 'connect' | 'sessions' | 'chat';
+
+/** Payload received by the paste bridge, awaiting on-device confirmation. */
+export interface PasteReceived {
+  readonly sender: string;
+  readonly server: string;
+  readonly code: string;
+  readonly linkHost?: string;
+  readonly receivedAt: number;
+}
+
+/** "Paste from other device" screen state (src/gui/views/paste.ts). */
+export interface PasteViewState {
+  readonly phase: 'starting' | 'waiting' | 'confirm' | 'error';
+  readonly url?: string;
+  readonly expiresAt?: number;
+  readonly visitedBy?: string;
+  readonly encrypted?: boolean;
+  readonly received?: PasteReceived;
+  readonly error?: string;
+}
 
 export interface GuiState {
   readonly activeView: GuiView;
@@ -55,6 +75,8 @@ export interface GuiState {
   readonly picker: PickerState | null;
   readonly permission: PermissionPromptState | null;
   readonly form: FormPromptState | null;
+  readonly helpOpen?: boolean;
+  readonly paste?: PasteViewState | null;
   readonly spinnerTick?: number;
 }
 
@@ -74,7 +96,7 @@ export const GUI_THEME = {
   borderMuted: rgb(32, 41, 56),
   text: rgb(241, 245, 249),
   textMuted: rgb(148, 163, 184),
-  textDim: rgb(100, 116, 139),
+  textDim: rgb(122, 135, 156), // 5.3:1 on bg; #64748b was 4.1:1
   accent: rgb(56, 189, 248),
   accentDark: rgb(14, 116, 144),
   accentText: rgb(6, 19, 31),
@@ -88,4 +110,13 @@ export const GUI_THEME = {
   magentaBg: rgb(48, 27, 74),
   scrollbarTrack: rgb(22, 28, 40),
   scrollbarThumb: rgb(71, 85, 105),
+} as const;
+
+/** Fixed 320x170 zones: status bar, body, hint bar (see design canvas). */
+export const GUI_LAYOUT = {
+  statusBarH: 14,
+  hintBarH: 13,
+  lineStep: 10,
+  keycapH: 9,
+  gutter: 6,
 } as const;

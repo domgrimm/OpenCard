@@ -396,7 +396,7 @@ export function mapSdlKeyDownToAction(
     return { type: 'delete' };
   }
   if (sym === SDLK_TAB) {
-    return { type: 'cycle_option', direction: shift ? -1 : 1 };
+    return resolveKeySequence(shift ? '\x1b[Z' : '\t', context);
   }
   if (sym === SDLK_LEFT) {
     return { type: 'cursor_left' };
@@ -429,67 +429,16 @@ export function mapSdlKeyDownToAction(
     return { type: 'nav_down' };
   }
 
-  if (ctrl && !alt) {
-    switch (sym) {
-      case 0x61: // a
-        return { type: 'pick_agent' };
-      case 0x62: // b
-      case 0x73: // s
-        return { type: 'session_list' };
-      case 0x63: // c
-        return { type: 'interrupt' };
-      case 0x64: // d
-      case 0x71: // q
-        return { type: 'quit' };
-      case 0x65: // e
-        return { type: 'cursor_end' };
-      case 0x67: // g
-        return { type: 'switch_server' };
-      case 0x68: // h
-        return { type: 'backspace' };
-      case 0x6c: // l
-        return { type: 'redraw' };
-      case 0x6e: // n
-        return { type: 'new_session' };
-      case 0x6f: // o
-        return { type: 'newline' };
-      case 0x70: // p
-        return { type: 'pick_model' };
-      case 0x75: // u
-        return { type: 'clear_line' };
-      case 0x77: // w
-        return { type: 'delete_word' };
-      default:
-        return null;
-    }
+  // Chords resolve through keymap.ts so bindings live in one table.
+  if (ctrl && !alt && sym >= 0x61 && sym <= 0x7a) {
+    const action = resolveKeySequence(String.fromCharCode(sym - 0x60), context);
+    return action.type === 'unknown' ? null : action;
   }
 
-  if (alt && !ctrl) {
-    if (sym >= 0x31 && sym <= 0x39) {
-      return { type: 'select_option', index: sym - 0x31 };
-    }
-    switch (sym) {
-      case 0x61: // a
-        return { type: 'pick_agent' };
-      case 0x67: // g
-        return { type: 'switch_server' };
-      case 0x6a: // j
-        return { type: 'scroll_down' };
-      case 0x6b: // k
-        return { type: 'scroll_up' };
-      case 0x6d: // m
-        return { type: 'pick_model' };
-      case 0x6e: // n
-        return { type: 'reject' };
-      case 0x71: // q
-        return { type: 'quit' };
-      case 0x73: // s
-        return { type: 'session_list' };
-      case 0x79: // y
-        return { type: 'approve' };
-      default:
-        return null;
-    }
+  if (alt && !ctrl && sym >= 0x21 && sym <= 0x7e) {
+    const ch = shift && sym === 0x2f ? '?' : String.fromCharCode(sym);
+    const action = resolveKeySequence(`\x1b${ch}`, context);
+    return action.type === 'unknown' || action.type === 'input' ? null : action;
   }
 
   return null;

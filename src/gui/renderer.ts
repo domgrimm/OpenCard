@@ -36,6 +36,9 @@ import {
   getPermissionDecisionForAction,
   renderPermissionOverlay,
 } from './views/permission.ts';
+import { renderHelpOverlay } from './views/help.ts';
+import { renderPasteView } from './views/paste.ts';
+import { renderServersView } from './views/servers.ts';
 import { renderSessionsView } from './views/sessions.ts';
 
 export {
@@ -106,8 +109,17 @@ export function getGuiKeyContext(state: GuiState): KeyContext {
   if (state.form !== null) {
     return 'form';
   }
+  if (state.helpOpen) {
+    return 'help';
+  }
+  if (state.paste) {
+    return 'paste';
+  }
   if (state.picker !== null) {
     return 'picker';
+  }
+  if (state.activeView === 'servers') {
+    return 'servers';
   }
   if (state.activeView === 'connect') {
     return 'connect';
@@ -131,7 +143,11 @@ export function renderGuiFrame(
     canvas ?? new PixelCanvas(DEFAULT_CANVAS_WIDTH, DEFAULT_CANVAS_HEIGHT);
   target.clearClip();
 
-  if (state.activeView === 'connect') {
+  if (state.paste) {
+    renderPasteView(state.paste, target);
+  } else if (state.activeView === 'servers') {
+    renderServersView(state, target);
+  } else if (state.activeView === 'connect') {
     renderConnectView(state, target);
   } else if (state.activeView === 'sessions') {
     renderSessionsView(state, target, nowMs);
@@ -141,6 +157,9 @@ export function renderGuiFrame(
 
   if (state.activeView !== 'chat' && state.picker !== null) {
     renderPickerModal(state.picker, state, target);
+  }
+  if (state.helpOpen) {
+    renderHelpOverlay(state, target);
   }
   if (state.permission !== null) {
     renderPermissionOverlay(state.permission, target);

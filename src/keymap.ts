@@ -9,11 +9,14 @@
 
 export type KeyContext =
   | 'connect'
+  | 'servers'
   | 'chat'
   | 'permission'
   | 'form'
   | 'sessions'
-  | 'picker';
+  | 'picker'
+  | 'paste'
+  | 'help';
 
 export type KeyAction =
   | { type: 'input'; text: string }
@@ -44,6 +47,17 @@ export type KeyAction =
   | { type: 'pick_model' }
   | { type: 'pick_agent' }
   | { type: 'redraw' }
+  | { type: 'help' }
+  | { type: 'filter' }
+  | { type: 'add_item' }
+  | { type: 'edit_item' }
+  | { type: 'delete_item' }
+  | { type: 'retry' }
+  | { type: 'cycle_agent' }
+  | { type: 'toggle_thinking' }
+  | { type: 'paste_remote' }
+  | { type: 'request_pair_code' }
+  | { type: 'regenerate' }
   | { type: 'quit' }
   | { type: 'unknown'; sequence: string };
 
@@ -63,20 +77,22 @@ export const DEFAULT_ESC_TIMEOUT_MS = 50;
 
 const NAV_CONTEXTS: readonly KeyContext[] = [
   'connect',
+  'servers',
   'permission',
   'form',
   'sessions',
   'picker',
 ];
 
+// Picker is excluded so bare letters/digits type into its filter.
 const LIST_AND_PROMPT_CONTEXTS: readonly KeyContext[] = [
   'permission',
   'form',
   'sessions',
-  'picker',
+  'servers',
 ];
 
-const LIST_ONLY_CONTEXTS: readonly KeyContext[] = ['sessions', 'picker'];
+const LIST_ONLY_CONTEXTS: readonly KeyContext[] = ['sessions', 'servers'];
 
 const INTERRUPT_ON_ESC_CONTEXTS: readonly KeyContext[] = [
   'chat',
@@ -86,8 +102,11 @@ const INTERRUPT_ON_ESC_CONTEXTS: readonly KeyContext[] = [
 
 const BACK_ON_ESC_CONTEXTS: readonly KeyContext[] = [
   'connect',
+  'servers',
   'sessions',
   'picker',
+  'paste',
+  'help',
 ];
 
 const OPTION_DIGIT_BINDINGS: readonly KeyBinding[] = Array.from(
@@ -208,7 +227,22 @@ export const KEY_BINDINGS: readonly KeyBinding[] = [
   { sequence: '\x04', label: 'Ctrl+D', action: { type: 'quit' } },
   { sequence: '\x1bq', label: 'Alt+q', action: { type: 'quit' } },
   { sequence: '\x11', label: 'Ctrl+Q', action: { type: 'quit' } },
-  { sequence: 'q', label: 'q', action: { type: 'quit' }, contexts: ['sessions'] },
+  { sequence: 'q', label: 'q', action: { type: 'quit' }, contexts: ['sessions', 'servers'] },
+
+  // Redesign additions (help overlay, filters, server list, pairing, paste bridge)
+  { sequence: '?', label: '?', action: { type: 'help' }, contexts: ['sessions', 'servers'] },
+  { sequence: '\x1b?', label: 'Alt+?', action: { type: 'help' } },
+  { sequence: '/', label: '/', action: { type: 'filter' }, contexts: ['sessions'] },
+  { sequence: '+', label: '+', action: { type: 'add_item' }, contexts: ['servers'] },
+  { sequence: 'e', label: 'e', action: { type: 'edit_item' }, contexts: ['servers', 'paste'] },
+  { sequence: 'd', label: 'd', action: { type: 'delete_item' }, contexts: ['servers'] },
+  { sequence: '\x1br', label: 'Alt+r', action: { type: 'retry' } },
+  { sequence: '\x1br', label: 'Alt+r', action: { type: 'request_pair_code' }, contexts: ['connect'] },
+  { sequence: '\t', label: 'Tab', action: { type: 'cycle_agent' }, contexts: ['chat'] },
+  { sequence: '\x1bt', label: 'Alt+t', action: { type: 'toggle_thinking' } },
+  { sequence: '\x1bp', label: 'Alt+p', action: { type: 'paste_remote' }, contexts: ['connect'] },
+  { sequence: '\x1bn', label: 'Alt+n', action: { type: 'regenerate' }, contexts: ['paste'] },
+  { sequence: 'n', label: 'n', action: { type: 'reject' }, contexts: ['paste'] },
 ];
 
 const globalMap = new Map<string, KeyAction>();

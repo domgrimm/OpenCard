@@ -1,4 +1,4 @@
-node_modules/
+node_modules
 profiles.json
 tokens/
 *.token

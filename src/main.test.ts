@@ -823,7 +823,7 @@ describe('OpenCardApp end-to-end key action and lifecycle handling', () => {
     stdin.pushBytes('\x1bm');
     await flushMicrotasks();
     assert.equal(app.getState().picker?.kind, 'model');
-    stdin.pushBytes('2');
+    stdin.pushBytes('\x1b2'); // Alt+2: bare digits type into the picker filter
     await flushMicrotasks();
     assert.equal(app.getState().picker, null);
     assert.deepEqual(calls.switchModels, [
