@@ -24,23 +24,51 @@ import {
   type SessionSyncState,
 } from './client.ts';
 import {
+  DEFAULT_CANVAS_HEIGHT,
+  DEFAULT_CANVAS_WIDTH,
+  PixelCanvas,
+} from './gui/canvas.ts';
+import {
+  createFbdevBackend,
+  createMemoryBackend,
+  createSdl2Backend,
+  detectDisplayKind,
+  type DisplayBackend,
+  type DisplayMode,
+  type ResolvedDisplayMode,
+} from './gui/backend.ts';
+import { getGuiKeyContext, renderGuiFrame } from './gui/renderer.ts';
+import type { ConnectViewState, GuiState, GuiView } from './gui/types.ts';
+import {
+  applyConnectKeyAction,
+  buildProfileFromConnectState,
+  createConnectViewState,
+} from './gui/views/connect.ts';
+import {
   DEFAULT_ESC_TIMEOUT_MS,
   KeyParser,
   type KeyAction,
 } from './keymap.ts';
 import {
   PROFILES_ENV_VAR,
+  createDefaultProfilesConfig,
+  deleteProfile,
+  listProfiles,
   loadProfiles,
   resolveProfilesPath,
   saveProfiles,
   selectProfile,
+  upsertProfile,
+  writeProfileTokenFile,
+  type AuthRef,
   type EnvMap,
   type Profile,
   type ProfilesConfig,
 } from './profiles.ts';
 import {
   ScreenRenderer,
-  getActiveKeyContext,
+  sanitizeDisplayText,
+  writeFrame,
   type TerminalStreamLike,
 } from './ui/renderer.ts';
 import type {
@@ -58,13 +86,22 @@ import type {
   SessionListItem,
   TerminalSize,
   UiState,
-  UiView,
 } from './ui/types.ts';
 import { applyFormKeyAction, createFormPromptState } from './ui/views/form.ts';
 import { getPermissionDecisionForAction } from './ui/views/permission.ts';
 import { computeListScrollOffset } from './ui/views/sessions.ts';
 
 export const PROFILE_ENV_VAR = 'OPENCARD_PROFILE';
+export const DISPLAY_ENV_VAR = 'OPENCARD_DISPLAY';
+export const DEFAULT_SDL_POLL_INTERVAL_MS = 16;
+
+const DISPLAY_MODES: readonly DisplayMode[] = [
+  'auto',
+  'fb',
+  'sdl',
+  'tui',
+  'headless',
+];
 
 export interface CliArgs {
   readonly profile?: string;
@@ -74,6 +111,7 @@ export interface CliArgs {
   readonly pairCode?: string;
   readonly pair: boolean;
   readonly tokenFile?: string;
+  readonly display: DisplayMode;
   readonly help: boolean;
 }
 
@@ -115,14 +153,33 @@ export interface ConnectedProfileResult {
   readonly client: OpenCardClient;
   readonly profileName: string;
   readonly profile: Profile;
+  readonly config: ProfilesConfig;
+}
+
+export interface AppState extends GuiState {
+  readonly view: GuiView;
 }
 
 export interface OpenCardAppOptions {
-  readonly client: OpenCardClient;
-  readonly profileName: string;
+  readonly client?: OpenCardClient;
+  readonly profileName?: string;
   readonly profileTarget?: string;
+  readonly initialView?: GuiView;
+  readonly initialConnectError?: string;
+  readonly fallbackToConnectOnError?: boolean;
+  readonly profilesConfig?: ProfilesConfig;
+  readonly profilesPath?: string;
+  readonly env?: EnvMap;
+  readonly cwd?: string;
+  readonly homeDir?: string;
+  readonly fetch?: typeof globalThis.fetch;
+  readonly makeClient?: ClientFactory;
   readonly dir?: string;
   readonly initialSessionID?: string;
+  readonly displayBackend?: DisplayBackend;
+  readonly display?: DisplayMode;
+  readonly canvas?: PixelCanvas;
+  readonly pollIntervalMs?: number;
   readonly stdin?: StdinStreamLike;
   readonly stdout?: StdoutStreamLike;
   readonly signalTarget?: SignalTargetLike;
@@ -137,9 +194,27 @@ export interface OpenCardApp {
   start(): Promise<void>;
   stop(): Promise<void>;
   render(): string[];
-  getState(): UiState;
+  getState(): AppState;
   getLastFrame(): string[];
+  getCanvas(): PixelCanvas | undefined;
   dispatchKeyAction(action: KeyAction): Promise<void>;
+  pollDisplayEvents(): Promise<void>;
+}
+
+export interface ResolveDisplayOptions {
+  readonly requestedMode: DisplayMode;
+  readonly env?: EnvMap;
+  readonly stdout?: StdoutStreamLike;
+  readonly overrideBackend?: DisplayBackend;
+  readonly detectKind?: typeof detectDisplayKind;
+  readonly createFbdev?: typeof createFbdevBackend;
+  readonly createSdl2?: typeof createSdl2Backend;
+  readonly createMemory?: typeof createMemoryBackend;
+}
+
+export interface ResolvedCliDisplay {
+  readonly mode: ResolvedDisplayMode;
+  readonly backend?: DisplayBackend;
 }
 
 export interface RunCliDeps {
@@ -153,21 +228,35 @@ export interface RunCliDeps {
   readonly fetch?: typeof globalThis.fetch;
   readonly terminalSize?: Partial<TerminalSize>;
   readonly escTimeoutMs?: number;
+  readonly displayBackend?: DisplayBackend;
+  readonly canvas?: PixelCanvas;
+  readonly pollIntervalMs?: number;
 }
 
 function getErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function parseDisplayMode(raw: string, source: string): DisplayMode {
+  const normalized = raw.trim().toLowerCase();
+  if ((DISPLAY_MODES as readonly string[]).includes(normalized)) {
+    return normalized as DisplayMode;
+  }
+  throw new Error(
+    `Invalid ${source} "${raw}". Expected one of: ${DISPLAY_MODES.join(', ')}`,
+  );
+}
+
 /** Return CLI usage instructions for `--help`. */
 export function formatHelpText(): string {
   return [
-    'OpenCard — thin keyboard-driven OpenCode terminal client',
+    'OpenCard — thin keyboard-driven OpenCode GUI & terminal client',
     '',
     'Usage:',
     '  opencard [options]',
     '',
     'Options:',
+    '  --display <mode>      Display backend: auto|fb|sdl|tui|headless (env: OPENCARD_DISPLAY, default: auto)',
     '  --profile <name>      Profile name from profiles.json (env: OPENCARD_PROFILE)',
     '  --profiles <path>     Path to profiles.json (env: OPENCARD_PROFILES)',
     '  --dir <path>          Working directory for new sessions (default: cwd)',
@@ -212,6 +301,10 @@ export function parseArgs(
   let pairCode: string | undefined;
   let pair = false;
   let tokenFile: string | undefined;
+  const envDisplay = env[DISPLAY_ENV_VAR]?.trim();
+  let display: DisplayMode = envDisplay
+    ? parseDisplayMode(envDisplay, DISPLAY_ENV_VAR)
+    : 'auto';
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -230,6 +323,12 @@ export function parseArgs(
     const inlineValue = eqIdx >= 0 ? raw.slice(eqIdx + 1) : undefined;
 
     switch (flag) {
+      case '--display': {
+        const res = takeFlagValue(argv, i, flag, inlineValue);
+        display = parseDisplayMode(res.value, '--display');
+        i = res.nextIndex;
+        break;
+      }
       case '--profile': {
         const res = takeFlagValue(argv, i, flag, inlineValue);
         profile = res.value.trim();
@@ -279,8 +378,86 @@ export function parseArgs(
     ...(pairCode !== undefined ? { pairCode } : {}),
     pair,
     ...(tokenFile !== undefined ? { tokenFile } : {}),
+    display,
     help,
   };
+}
+
+/**
+ * Resolve the display backend for `requestedMode`, falling back to `tui` (or
+ * `headless` when not on a TTY) if `auto` cannot initialize SDL2 or fbdev.
+ */
+export async function resolveCliDisplay(
+  options: ResolveDisplayOptions,
+): Promise<ResolvedCliDisplay> {
+  if (options.overrideBackend) {
+    const kind = options.overrideBackend.kind;
+    return {
+      mode: kind === 'fbdev' ? 'fb' : kind === 'sdl2' ? 'sdl' : 'headless',
+      backend: options.overrideBackend,
+    };
+  }
+
+  const env = options.env ?? process.env;
+  const detect = options.detectKind ?? detectDisplayKind;
+  const makeFbdev = options.createFbdev ?? createFbdevBackend;
+  const makeSdl2 = options.createSdl2 ?? createSdl2Backend;
+  const makeMemory = options.createMemory ?? createMemoryBackend;
+  const isTTY = Boolean(options.stdout?.isTTY);
+
+  const detected = detect({
+    mode: options.requestedMode,
+    env,
+    isTTY,
+  });
+
+  if (options.requestedMode !== 'auto') {
+    switch (detected) {
+      case 'fb':
+        return { mode: 'fb', backend: makeFbdev({ env, ttyStream: options.stdout }) };
+      case 'sdl':
+        return { mode: 'sdl', backend: await makeSdl2({ env }) };
+      case 'headless':
+        return { mode: 'headless', backend: makeMemory() };
+      case 'tui':
+        return { mode: 'tui' };
+    }
+  }
+
+  if (detected === 'sdl') {
+    try {
+      return { mode: 'sdl', backend: await makeSdl2({ env }) };
+    } catch {
+      const fbDetected = detect({
+        mode: 'auto',
+        env,
+        isBun: false,
+        isTTY,
+      });
+      if (fbDetected === 'fb') {
+        try {
+          return { mode: 'fb', backend: makeFbdev({ env, ttyStream: options.stdout }) };
+        } catch {
+          // Fall through to TUI/headless below.
+        }
+      }
+      return isTTY ? { mode: 'tui' } : { mode: 'headless', backend: makeMemory() };
+    }
+  }
+
+  if (detected === 'fb') {
+    try {
+      return { mode: 'fb', backend: makeFbdev({ env, ttyStream: options.stdout }) };
+    } catch {
+      return isTTY ? { mode: 'tui' } : { mode: 'headless', backend: makeMemory() };
+    }
+  }
+
+  if (detected === 'tui') {
+    return { mode: 'tui' };
+  }
+
+  return { mode: 'headless', backend: makeMemory() };
 }
 
 /**
@@ -296,6 +473,7 @@ export async function connectProfileClient(
   const homeDir = options.homeDir ?? os.homedir();
   const { name, profile } = selectProfile(options.config, options.args.profile);
 
+  let nextConfig = options.config;
   let effectiveProfile: Profile = {
     ...profile,
     ...(profile.tokenRef ? { tokenRef: { ...profile.tokenRef } } : {}),
@@ -332,16 +510,17 @@ export async function connectProfileClient(
         options.args.profilesPath,
         env,
         cwd,
+        homeDir,
       );
       if (fs.existsSync(resolvedProfilesFile)) {
-        const updatedConfig: ProfilesConfig = {
+        nextConfig = {
           ...options.config,
           profiles: {
             ...options.config.profiles,
             [name]: effectiveProfile,
           },
         };
-        saveProfiles(updatedConfig, { path: resolvedProfilesFile, env, cwd });
+        saveProfiles(nextConfig, { path: resolvedProfilesFile, env, cwd });
       }
     } else {
       // Keep single-session redeemed token in memory; never persist raw secrets.
@@ -370,7 +549,7 @@ export async function connectProfileClient(
     headers: transientAuthHeader ? { Authorization: transientAuthHeader } : undefined,
   });
 
-  return { client, profileName: name, profile: effectiveProfile };
+  return { client, profileName: name, profile: effectiveProfile, config: nextConfig };
 }
 
 /** Map SessionSync connection phase to UI connection indicator state. */
@@ -924,30 +1103,141 @@ function removeListener(
   }
 }
 
+function formatConnectTuiLines(connect: ConnectViewState, cols: number): string[] {
+  const slotLabel = connect.isNewProfile
+    ? '+ New Profile'
+    : `${sanitizeDisplayText(connect.profileName || 'local')} (${connect.selectedProfileIndex + 1}/${Math.max(1, connect.profiles.length)}) | + New`;
+  const mark = (field: ConnectViewState['focus'], text: string) =>
+    connect.focus === field ? `> ${text}` : `  ${text}`;
+  const maskSecret =
+    connect.authMethod === 'pair-code'
+      ? connect.secret
+      : '•'.repeat(connect.secret.length);
+  const banner = connect.errorMessage
+    ? `! ${sanitizeDisplayText(connect.errorMessage)}`
+    : connect.statusMessage
+      ? `* ${sanitizeDisplayText(connect.statusMessage)}`
+      : `  ${sanitizeDisplayText(connect.existingTokenSummary || 'Ready')}`;
+
+  const lines = [
+    `OpenCard Login${connect.busy ? ' [BUSY]' : ''}`,
+    mark('profileSelect', `Prof: < ${slotLabel} >`),
+    mark('profileName', `Name: ${sanitizeDisplayText(connect.profileName)}`),
+    mark('kind', `Mode: < ${connect.kind} >`),
+    mark('baseUrl', `URL:  ${sanitizeDisplayText(connect.baseUrl)}`),
+    mark('authMethod', `Auth: < ${connect.authMethod} >`),
+    mark(
+      'secret',
+      `${connect.authMethod === 'pair-code' ? 'Code' : 'Pass'}: ${maskSecret || '(empty)'}`,
+    ),
+    `${connect.focus === 'connectBtn' ? '[Connect]' : ' Connect '} ${connect.focus === 'testBtn' ? '[Test]' : ' Test '} ${connect.focus === 'deleteBtn' ? '[Del]' : ' Del '}`,
+    banner,
+    'Tab:next <-/->:opt Enter:go Esc:back',
+  ];
+  return lines.map((line) => line.slice(0, Math.max(0, cols)));
+}
+
+function validateConnectInputs(state: ConnectViewState): {
+  name: string;
+  baseUrl: string;
+} {
+  const name = sanitizeDisplayText(state.profileName).trim() || 'remote';
+  const baseUrl = sanitizeDisplayText(state.baseUrl).trim().replace(/\/+$/, '');
+  if (!baseUrl) {
+    throw new Error('Server URL is required');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    throw new Error(`Invalid Server URL: ${baseUrl}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Server URL must start with http:// or https://');
+  }
+  return { name, baseUrl };
+}
+
+function buildTransientAuthHeader(
+  method: 'basic' | 'bearer',
+  secret: string,
+  username: string = 'opencode',
+): string {
+  if (method === 'bearer') {
+    return `Bearer ${secret}`;
+  }
+  const encoded = Buffer.from(`${username}:${secret}`, 'utf8').toString('base64');
+  return `Basic ${encoded}`;
+}
+
 /**
  * Create the testable OpenCard UI + session controller decoupled from real TTY
  * globals and `process.exit`.
  */
 export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
-  const client = options.client;
+  const env = options.env ?? process.env;
+  const cwd = options.cwd ?? process.cwd();
+  const homeDir = options.homeDir ?? os.homedir();
   const stdin: StdinStreamLike = options.stdin ?? process.stdin;
   const stdout: StdoutStreamLike = options.stdout ?? process.stdout;
   const signalTarget: SignalTargetLike | undefined =
     options.signalTarget ?? (options.attachProcessSignals === false ? undefined : process);
   const escTimeoutMs = options.escTimeoutMs ?? DEFAULT_ESC_TIMEOUT_MS;
-  const workingDir = options.dir ?? process.cwd();
+  const workingDir = options.dir ?? cwd;
+  const resolvedProfilesPath = resolveProfilesPath(
+    options.profilesPath,
+    env,
+    cwd,
+    homeDir,
+  );
+
+  const displayBackend: DisplayBackend | undefined =
+    options.displayBackend ??
+    (options.display === 'headless' ? createMemoryBackend() : undefined);
+  const guiCanvas: PixelCanvas | undefined = displayBackend
+    ? (options.canvas ?? new PixelCanvas(DEFAULT_CANVAS_WIDTH, DEFAULT_CANVAS_HEIGHT))
+    : undefined;
 
   const renderer = new ScreenRenderer(stdout);
-  const keyParser = new KeyParser(options.initialSessionID ? 'chat' : 'sessions');
+  let profilesConfig: ProfilesConfig =
+    options.profilesConfig ?? createDefaultProfilesConfig();
+  let activeClient: OpenCardClient | undefined = options.client;
+  let activeProfileName: string =
+    options.profileName ??
+    profilesConfig.defaultProfile ??
+    Object.keys(profilesConfig.profiles)[0] ??
+    'local';
+  let activeProfileTarget: string | undefined = options.profileTarget;
 
-  let view: UiView = options.initialSessionID ? 'chat' : 'sessions';
-  let connection: ConnectionState = 'connecting';
-  let connectionError: string | undefined;
+  let view: GuiView =
+    options.initialView ??
+    (options.initialSessionID ? 'chat' : activeClient ? 'sessions' : 'connect');
+  const keyParser = new KeyParser(view);
+
+  let connectState: ConnectViewState = createConnectViewState(
+    listProfiles(profilesConfig),
+    options.profileName,
+  );
+  if (options.initialConnectError) {
+    connectState = {
+      ...connectState,
+      errorMessage: options.initialConnectError,
+    };
+  }
+
+  let connection: ConnectionState = options.initialConnectError
+    ? 'error'
+    : view === 'connect'
+      ? 'disconnected'
+      : 'connecting';
+  let connectionError: string | undefined = options.initialConnectError;
+  let serverInfoLabel: string | undefined;
+  let spinnerTick = 0;
 
   let sessionsData: SessionInfo[] = [];
   let sessionSelectedIndex = 0;
   let sessionScrollOffset = 0;
-  let sessionsLoading = true;
+  let sessionsLoading = view !== 'connect';
   let sessionsError: string | undefined;
 
   let modelsData: ModelInfo[] = [];
@@ -980,11 +1270,13 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   let latestSyncState: SessionSyncState | undefined;
 
   let escTimer: ReturnType<typeof setTimeout> | undefined;
+  let pollTimer: ReturnType<typeof setInterval> | undefined;
   let rawModeEnabled = false;
   let started = false;
   let stopped = false;
   let listenersAttached = false;
   let lastFrame: string[] = [];
+  let tuiConnectPrevLines: string[] | undefined;
   let actionChain: Promise<void> = Promise.resolve();
 
   let resolveDone!: () => void;
@@ -1011,20 +1303,30 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     });
   }
 
-  function getState(): UiState {
+  function getListBodyRows(): number {
+    if (displayBackend) {
+      return view === 'sessions' ? 4 : 6;
+    }
+    return Math.max(1, renderer.getSize(options.terminalSize).rows - 2);
+  }
+
+  function getState(): AppState {
     // Keep permission/form hidden while picker overlay is active so key context matches rendered screen.
     const effectivePermission = pickerState ? null : permissionState;
     const effectiveForm = pickerState || effectivePermission ? null : formState;
 
     return {
       view,
+      activeView: view,
       connection,
       ...(connectionError !== undefined ? { connectionError } : {}),
-      profileName: options.profileName,
+      profileName: activeProfileName,
+      ...(serverInfoLabel !== undefined ? { serverInfoLabel } : {}),
+      connect: connectState,
       sessions: {
-        profileName: options.profileName,
-        ...(options.profileTarget !== undefined
-          ? { profileTarget: options.profileTarget }
+        profileName: activeProfileName,
+        ...(activeProfileTarget !== undefined
+          ? { profileTarget: activeProfileTarget }
           : {}),
         items: buildSessionListItems(),
         selectedIndex: sessionSelectedIndex,
@@ -1036,6 +1338,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       picker: pickerState,
       permission: effectivePermission,
       form: effectiveForm,
+      spinnerTick,
     };
   }
 
@@ -1044,8 +1347,44 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       return lastFrame;
     }
     const state = getState();
-    keyParser.setContext(getActiveKeyContext(state));
-    lastFrame = renderer.render(state, options.terminalSize);
+    keyParser.setContext(getGuiKeyContext(state));
+
+    if (displayBackend && guiCanvas) {
+      if (
+        state.connection === 'connecting' ||
+        state.connection === 'reconnecting' ||
+        state.connect.busy ||
+        state.chat.status.type === 'busy'
+      ) {
+        spinnerTick = (spinnerTick + 1) % 4;
+      }
+      renderGuiFrame({ ...state, spinnerTick }, guiCanvas);
+      displayBackend.present(guiCanvas);
+      return lastFrame;
+    }
+
+    if (state.activeView === 'connect') {
+      const size = renderer.getSize(options.terminalSize);
+      const lines = formatConnectTuiLines(state.connect, size.cols);
+      tuiConnectPrevLines = writeFrame(
+        stdout,
+        lines,
+        size,
+        tuiConnectPrevLines,
+        null,
+        null,
+      );
+      lastFrame = tuiConnectPrevLines;
+      renderer.invalidate();
+      return lastFrame;
+    }
+
+    tuiConnectPrevLines = undefined;
+    const uiState: UiState = {
+      ...state,
+      view: state.activeView === 'chat' ? 'chat' : 'sessions',
+    };
+    lastFrame = renderer.render(uiState, options.terminalSize);
     return lastFrame;
   }
 
@@ -1162,7 +1501,488 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     }
   }
 
+  async function switchToConnect(errorMessage?: string): Promise<void> {
+    await stopActiveSync();
+    activeClient = undefined;
+    activeSessionId = undefined;
+    latestSyncState = undefined;
+    overrideModelLabel = undefined;
+    overrideAgentLabel = undefined;
+    sessionsData = [];
+    sessionSelectedIndex = 0;
+    sessionScrollOffset = 0;
+    sessionsLoading = false;
+    sessionsError = undefined;
+    modelsData = [];
+    defaultModel = null;
+    agentsData = [];
+    chatState = {
+      messages: [],
+      streamingText: '',
+      activeTools: [],
+      scrollOffset: 0,
+      input: { text: '', cursor: 0 },
+      status: { type: 'idle' },
+    };
+    pickerState = null;
+    permissionState = null;
+    formState = null;
+    resolvedPermissionIds.clear();
+    resolvedFormIds.clear();
+    connection = errorMessage ? 'error' : 'disconnected';
+    connectionError = errorMessage;
+    serverInfoLabel = undefined;
+    view = 'connect';
+    connectState = createConnectViewState(
+      listProfiles(profilesConfig),
+      activeProfileName,
+    );
+    if (errorMessage) {
+      connectState = {
+        ...connectState,
+        errorMessage,
+      };
+    }
+    tuiConnectPrevLines = undefined;
+    renderer.invalidate();
+    render();
+  }
+
+  async function loadInitialServerData(
+    targetClient: OpenCardClient,
+    initialSessionID?: string,
+  ): Promise<void> {
+    const [sessionsRes, modelsRes, defaultModelRes, agentsRes] =
+      await Promise.allSettled([
+        targetClient.session.list(),
+        targetClient.model.list(),
+        targetClient.model.default(),
+        targetClient.agent.list(),
+      ]);
+
+    if (stopped || activeClient !== targetClient) return;
+
+    sessionsLoading = false;
+    if (sessionsRes.status === 'fulfilled') {
+      sessionsData = [...sessionsRes.value.data];
+      sessionsError = undefined;
+    } else {
+      sessionsError = getErrorMessage(sessionsRes.reason);
+    }
+
+    if (modelsRes.status === 'fulfilled') {
+      const enabled = modelsRes.value.data.filter((m) => m.enabled);
+      modelsData = enabled.length > 0 ? enabled : [...modelsRes.value.data];
+    }
+    if (defaultModelRes.status === 'fulfilled') {
+      defaultModel = defaultModelRes.value.data;
+    }
+    if (agentsRes.status === 'fulfilled') {
+      const visible = agentsRes.value.data.filter(
+        (a) => !a.hidden && a.mode !== 'subagent',
+      );
+      agentsData = visible.length > 0 ? visible : [...agentsRes.value.data];
+    }
+
+    if (initialSessionID) {
+      let targetInfo = sessionsData.find((s) => s.id === initialSessionID);
+      if (!targetInfo) {
+        try {
+          targetInfo = await targetClient.session.get({
+            sessionID: initialSessionID,
+          });
+        } catch {
+          // Fall back to opening the session ID directly so SessionSync can surface errors.
+        }
+      }
+      if (!stopped && activeClient === targetClient) {
+        await openSession(initialSessionID, targetInfo);
+      }
+      return;
+    }
+
+    render();
+  }
+
+  function buildCandidateClientForConnect(optionsArg: {
+    baseUrl: string;
+    existing?: Profile;
+    allowEnteredSecret: boolean;
+  }): {
+    client: OpenCardClient;
+    profile: Profile;
+    enteredSecret: string;
+  } {
+    const existing = optionsArg.existing;
+    const enteredSecret = connectState.secret.replace(/[\r\n]+$/, '');
+    if (enteredSecret.length > 0 && /[\r\n\0]/.test(enteredSecret)) {
+      throw new Error('Token secret must not contain newline or NUL characters');
+    }
+
+    let candidateProfile: Profile;
+    let transientHeaders: Record<string, string> | undefined;
+
+    if (connectState.authMethod === 'none') {
+      candidateProfile = {
+        kind: connectState.kind,
+        baseUrl: optionsArg.baseUrl,
+        ...(existing?.description ? { description: existing.description } : {}),
+        tokenRef: { kind: 'none' },
+        ...(existing?.headers ? { headers: { ...existing.headers } } : {}),
+        ...(existing?.sshTunnel ? { sshTunnel: { ...existing.sshTunnel } } : {}),
+      };
+    } else if (connectState.authMethod === 'pair-code') {
+      // Never consume single-use pairing code in helper; preserve existing ref if any for Test.
+      const fallbackRef: AuthRef = existing?.tokenRef
+        ? { ...existing.tokenRef }
+        : { kind: 'none' };
+      candidateProfile = {
+        kind: connectState.kind,
+        baseUrl: optionsArg.baseUrl,
+        ...(existing?.description ? { description: existing.description } : {}),
+        tokenRef: fallbackRef,
+        ...(existing?.headers ? { headers: { ...existing.headers } } : {}),
+        ...(existing?.sshTunnel ? { sshTunnel: { ...existing.sshTunnel } } : {}),
+      };
+    } else if (optionsArg.allowEnteredSecret && enteredSecret.trim().length > 0) {
+      const username = existing?.tokenRef?.username ?? 'opencode';
+      transientHeaders = {
+        Authorization: buildTransientAuthHeader(
+          connectState.authMethod,
+          enteredSecret,
+          username,
+        ),
+      };
+      candidateProfile = {
+        kind: connectState.kind,
+        baseUrl: optionsArg.baseUrl,
+        ...(existing?.description ? { description: existing.description } : {}),
+        tokenRef: { kind: 'none' },
+        ...(existing?.headers ? { headers: { ...existing.headers } } : {}),
+        ...(existing?.sshTunnel ? { sshTunnel: { ...existing.sshTunnel } } : {}),
+      };
+    } else if (
+      existing?.tokenRef &&
+      existing.tokenRef.kind === connectState.authMethod
+    ) {
+      candidateProfile = {
+        kind: connectState.kind,
+        baseUrl: optionsArg.baseUrl,
+        ...(existing.description ? { description: existing.description } : {}),
+        tokenRef: { ...existing.tokenRef },
+        ...(existing.headers ? { headers: { ...existing.headers } } : {}),
+        ...(existing.sshTunnel ? { sshTunnel: { ...existing.sshTunnel } } : {}),
+      };
+    } else {
+      candidateProfile = buildProfileFromConnectState(connectState).profile;
+    }
+
+    const candidateClient = createOpenCardClient({
+      profile: candidateProfile,
+      env,
+      homeDir,
+      fetch: options.fetch,
+      makeClient: options.makeClient,
+      headers: transientHeaders,
+    });
+
+    return { client: candidateClient, profile: candidateProfile, enteredSecret };
+  }
+
+  async function testConnectCandidate(): Promise<void> {
+    connectState = {
+      ...connectState,
+      busy: true,
+      errorMessage: undefined,
+      statusMessage: undefined,
+    };
+    connection = 'connecting';
+    connectionError = undefined;
+    render();
+
+    try {
+      const { name, baseUrl } = validateConnectInputs(connectState);
+      const existing = !connectState.isNewProfile
+        ? connectState.profiles[connectState.selectedProfileIndex]?.profile
+        : undefined;
+      const { client: testClient } = buildCandidateClientForConnect({
+        baseUrl,
+        existing,
+        allowEnteredSecret: true,
+      });
+      const info = await testClient.server.info();
+      if (stopped || view !== 'connect') return;
+
+      const ver = info?.version ? `v${info.version}` : 'ok';
+      serverInfoLabel = ver;
+      connection = 'connected';
+      connectionError = undefined;
+      connectState = {
+        ...connectState,
+        busy: false,
+        errorMessage: undefined,
+        statusMessage:
+          connectState.authMethod === 'pair-code'
+            ? `Reachable (${ver}); pair code not consumed`
+            : `Connected ${ver} (${name})`,
+      };
+      render();
+    } catch (err) {
+      if (stopped || view !== 'connect') return;
+      const msg = getErrorMessage(err);
+      connection = 'error';
+      connectionError = msg;
+      connectState = {
+        ...connectState,
+        busy: false,
+        errorMessage: msg,
+        statusMessage: undefined,
+      };
+      render();
+    }
+  }
+
+  async function executeConnectAndSave(): Promise<void> {
+    connectState = {
+      ...connectState,
+      busy: true,
+      errorMessage: undefined,
+      statusMessage: undefined,
+    };
+    connection = 'connecting';
+    connectionError = undefined;
+    render();
+
+    try {
+      const { name, baseUrl } = validateConnectInputs(connectState);
+      const existing = !connectState.isNewProfile
+        ? connectState.profiles[connectState.selectedProfileIndex]?.profile
+        : undefined;
+      const enteredSecret = connectState.secret.replace(/[\r\n]+$/, '');
+      if (enteredSecret.length > 0 && /[\r\n\0]/.test(enteredSecret)) {
+        throw new Error('Token secret must not contain newline or NUL characters');
+      }
+
+      let savedProfile: Profile;
+      let nextClient: OpenCardClient;
+      let serverVerLabel: string | undefined;
+
+      if (connectState.authMethod === 'pair-code') {
+        const code = connectState.secret.trim();
+        if (!code) {
+          throw new Error('Pairing code is required');
+        }
+        const redeemed = await redeemPairingCode({
+          code,
+          baseUrl,
+          headers: existing?.headers,
+          fetch: options.fetch,
+          makeClient: options.makeClient,
+        });
+        const tokenFilePath = writeProfileTokenFile(name, redeemed.token, {
+          profilesPath: resolvedProfilesPath,
+          env,
+          cwd,
+          homeDir,
+        });
+        savedProfile = buildProfileFromConnectState(connectState, tokenFilePath).profile;
+        const nextConfig = upsertProfile(
+          profilesConfig,
+          name,
+          savedProfile,
+          profilesConfig.defaultProfile === undefined,
+        );
+        saveProfiles(nextConfig, { path: resolvedProfilesPath, env, cwd });
+        profilesConfig = nextConfig;
+        nextClient = createOpenCardClient({
+          profile: savedProfile,
+          env,
+          homeDir,
+          fetch: options.fetch,
+          makeClient: options.makeClient,
+        });
+        const info = await nextClient.server.info();
+        serverVerLabel = info?.version ? `v${info.version}` : undefined;
+      } else if (
+        (connectState.authMethod === 'basic' || connectState.authMethod === 'bearer') &&
+        enteredSecret.trim().length > 0
+      ) {
+        const { client: probeClient } = buildCandidateClientForConnect({
+          baseUrl,
+          existing,
+          allowEnteredSecret: true,
+        });
+        const info = await probeClient.server.info();
+        serverVerLabel = info?.version ? `v${info.version}` : undefined;
+        if (stopped || view !== 'connect') return;
+
+        const tokenFilePath = writeProfileTokenFile(name, enteredSecret, {
+          profilesPath: resolvedProfilesPath,
+          env,
+          cwd,
+          homeDir,
+        });
+        savedProfile = buildProfileFromConnectState(connectState, tokenFilePath).profile;
+        const nextConfig = upsertProfile(
+          profilesConfig,
+          name,
+          savedProfile,
+          profilesConfig.defaultProfile === undefined,
+        );
+        saveProfiles(nextConfig, { path: resolvedProfilesPath, env, cwd });
+        profilesConfig = nextConfig;
+        nextClient = createOpenCardClient({
+          profile: savedProfile,
+          env,
+          homeDir,
+          fetch: options.fetch,
+          makeClient: options.makeClient,
+        });
+      } else {
+        const { client: candidateClient, profile: candidateProfile } =
+          buildCandidateClientForConnect({
+            baseUrl,
+            existing,
+            allowEnteredSecret: false,
+          });
+        const info = await candidateClient.server.info();
+        serverVerLabel = info?.version ? `v${info.version}` : undefined;
+        if (stopped || view !== 'connect') return;
+
+        savedProfile = candidateProfile;
+        const nextConfig = upsertProfile(
+          profilesConfig,
+          name,
+          savedProfile,
+          profilesConfig.defaultProfile === undefined,
+        );
+        saveProfiles(nextConfig, { path: resolvedProfilesPath, env, cwd });
+        profilesConfig = nextConfig;
+        nextClient = candidateClient;
+      }
+
+      if (stopped || view !== 'connect') return;
+
+      activeClient = nextClient;
+      activeProfileName = name;
+      activeProfileTarget = savedProfile.baseUrl;
+      serverInfoLabel = serverVerLabel;
+      connection = 'connected';
+      connectionError = undefined;
+      connectState = createConnectViewState(listProfiles(profilesConfig), name);
+      sessionsData = [];
+      sessionSelectedIndex = 0;
+      sessionScrollOffset = 0;
+      sessionsLoading = true;
+      sessionsError = undefined;
+      modelsData = [];
+      defaultModel = null;
+      agentsData = [];
+      view = 'sessions';
+      tuiConnectPrevLines = undefined;
+      renderer.invalidate();
+      render();
+
+      await loadInitialServerData(nextClient);
+    } catch (err) {
+      if (stopped || view !== 'connect') return;
+      const msg = getErrorMessage(err);
+      connection = 'error';
+      connectionError = msg;
+      connectState = {
+        ...createConnectViewState(
+          listProfiles(profilesConfig),
+          connectState.isNewProfile ? undefined : connectState.profileName,
+        ),
+        ...connectState,
+        profiles: listProfiles(profilesConfig),
+        busy: false,
+        errorMessage: msg,
+        statusMessage: undefined,
+      };
+      render();
+    }
+  }
+
+  function deleteSelectedProfile(): void {
+    if (connectState.isNewProfile) {
+      connectState = {
+        ...connectState,
+        errorMessage: 'Cannot delete an unsaved profile',
+        statusMessage: undefined,
+      };
+      render();
+      return;
+    }
+    const targetName =
+      connectState.profiles[connectState.selectedProfileIndex]?.name ??
+      connectState.profileName;
+    try {
+      const nextConfig = deleteProfile(profilesConfig, targetName);
+      saveProfiles(nextConfig, { path: resolvedProfilesPath, env, cwd });
+      profilesConfig = nextConfig;
+      connectState = {
+        ...createConnectViewState(listProfiles(profilesConfig)),
+        statusMessage: `Deleted "${targetName}"`,
+      };
+      connectionError = undefined;
+    } catch (err) {
+      connectState = {
+        ...connectState,
+        errorMessage: getErrorMessage(err),
+        statusMessage: undefined,
+      };
+    }
+    render();
+  }
+
+  async function handleConnectAction(action: KeyAction): Promise<void> {
+    if (connectState.busy) {
+      if (action.type === 'interrupt' && !activeClient) {
+        await stop();
+      }
+      return;
+    }
+
+    const res = applyConnectKeyAction(connectState, action);
+    connectState = res.state;
+
+    if (res.command === 'back') {
+      if (action.type === 'interrupt' && !activeClient) {
+        await stop();
+        return;
+      }
+      if (activeClient) {
+        view = 'sessions';
+        tuiConnectPrevLines = undefined;
+        renderer.invalidate();
+        render();
+        return;
+      }
+      render();
+      return;
+    }
+
+    if (res.command === 'test') {
+      await testConnectCandidate();
+      return;
+    }
+    if (res.command === 'connect') {
+      await executeConnectAndSave();
+      return;
+    }
+    if (res.command === 'delete') {
+      deleteSelectedProfile();
+      return;
+    }
+
+    render();
+  }
+
   async function openSession(sessionID: string, sessionInfo?: SessionInfo): Promise<void> {
+    const currentClient = activeClient;
+    if (!currentClient) return;
+
     if (sessionInfo && !sessionsData.some((s) => s.id === sessionID)) {
       sessionsData = [sessionInfo, ...sessionsData];
     }
@@ -1202,7 +2022,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         ...(info?.tokens ? { tokens: info.tokens } : {}),
       };
 
-      const sync = client.syncSession({
+      const sync = currentClient.syncSession({
         sessionID,
         location: { directory: workingDir },
       });
@@ -1218,8 +2038,11 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   }
 
   async function refreshSessionsList(): Promise<void> {
+    const currentClient = activeClient;
+    if (!currentClient) return;
     try {
-      const res = await client.session.list();
+      const res = await currentClient.session.list();
+      if (stopped || activeClient !== currentClient) return;
       sessionsData = [...res.data];
       sessionsError = undefined;
       if (activeSessionId) {
@@ -1232,21 +2055,26 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         sessionSelectedIndex = Math.max(0, sessionsData.length - 1);
       }
     } catch (err) {
+      if (stopped || activeClient !== currentClient) return;
       sessionsError = getErrorMessage(err);
     }
   }
 
   async function createAndOpenSession(): Promise<void> {
+    const currentClient = activeClient;
+    if (!currentClient) return;
     try {
-      const created = await client.session.create({
+      const created = await currentClient.session.create({
         location: { directory: workingDir },
       });
+      if (stopped || activeClient !== currentClient) return;
       sessionsError = undefined;
       sessionsData = [created, ...sessionsData.filter((s) => s.id !== created.id)];
       sessionSelectedIndex = 0;
       sessionScrollOffset = 0;
       await openSession(created.id, created);
     } catch (err) {
+      if (stopped || activeClient !== currentClient) return;
       const msg = getErrorMessage(err);
       if (view === 'sessions') {
         sessionsError = msg;
@@ -1258,19 +2086,23 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   }
 
   async function openPicker(kind: PickerKind): Promise<void> {
+    const currentClient = activeClient;
+    if (!currentClient) return;
     if (kind === 'model') {
       if (modelsData.length === 0) {
         try {
           const [listRes, defRes] = await Promise.all([
-            client.model.list(),
-            client.model.default(),
+            currentClient.model.list(),
+            currentClient.model.default(),
           ]);
+          if (stopped || activeClient !== currentClient) return;
           modelsData = listRes.data.filter((m) => m.enabled);
           if (modelsData.length === 0) {
             modelsData = [...listRes.data];
           }
           defaultModel = defRes.data;
         } catch (err) {
+          if (stopped || activeClient !== currentClient) return;
           chatState = { ...chatState, notice: `Err: ${getErrorMessage(err)}` };
           render();
           return;
@@ -1290,7 +2122,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         };
       });
       const activeIdx = Math.max(0, items.findIndex((it) => it.active));
-      const bodyRows = Math.max(1, renderer.getSize(options.terminalSize).rows - 2);
+      const bodyRows = getListBodyRows();
       pickerState = {
         kind: 'model',
         items,
@@ -1303,10 +2135,12 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
 
     if (agentsData.length === 0) {
       try {
-        const res = await client.agent.list();
+        const res = await currentClient.agent.list();
+        if (stopped || activeClient !== currentClient) return;
         const visible = res.data.filter((a) => !a.hidden && a.mode !== 'subagent');
         agentsData = visible.length > 0 ? visible : [...res.data];
       } catch (err) {
+        if (stopped || activeClient !== currentClient) return;
         chatState = { ...chatState, notice: `Err: ${getErrorMessage(err)}` };
         render();
         return;
@@ -1321,7 +2155,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       agent,
     }));
     const activeIdx = Math.max(0, items.findIndex((it) => it.active));
-    const bodyRows = Math.max(1, renderer.getSize(options.terminalSize).rows - 2);
+    const bodyRows = getListBodyRows();
     pickerState = {
       kind: 'agent',
       items,
@@ -1332,9 +2166,10 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   }
 
   async function applyPickerSelection(item: PickerItem): Promise<void> {
+    const currentClient = activeClient;
     const kind = pickerState?.kind;
     pickerState = null;
-    if (!activeSessionId || !kind) {
+    if (!currentClient || !activeSessionId || !kind) {
       render();
       return;
     }
@@ -1342,10 +2177,11 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     if (kind === 'model' && item.model) {
       const modelId = item.model.modelID || item.model.id;
       try {
-        await client.session.switchModel({
+        await currentClient.session.switchModel({
           sessionID: activeSessionId,
           model: { id: modelId, providerID: item.model.providerID },
         });
+        if (stopped || activeClient !== currentClient) return;
         overrideModelLabel = `${item.model.providerID}/${modelId}`;
         chatState = {
           ...chatState,
@@ -1353,6 +2189,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
           notice: undefined,
         };
       } catch (err) {
+        if (stopped || activeClient !== currentClient) return;
         chatState = { ...chatState, notice: `Err: ${getErrorMessage(err)}` };
       }
       render();
@@ -1362,10 +2199,11 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     if (kind === 'agent' && item.agent) {
       const agentId = item.agent.id || item.agent.name;
       try {
-        await client.session.switchAgent({
+        await currentClient.session.switchAgent({
           sessionID: activeSessionId,
           agent: agentId,
         });
+        if (stopped || activeClient !== currentClient) return;
         overrideAgentLabel = agentId;
         chatState = {
           ...chatState,
@@ -1373,6 +2211,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
           notice: undefined,
         };
       } catch (err) {
+        if (stopped || activeClient !== currentClient) return;
         chatState = { ...chatState, notice: `Err: ${getErrorMessage(err)}` };
       }
       render();
@@ -1380,7 +2219,8 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   }
 
   async function submitPermissionDecision(decision: PermissionDecision): Promise<void> {
-    if (!permissionState) return;
+    const currentClient = activeClient;
+    if (!currentClient || !permissionState) return;
     const req = permissionState.request;
     const targetSessionID = req.sessionID || activeSessionId;
     if (!targetSessionID) return;
@@ -1389,11 +2229,12 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     render();
 
     try {
-      await client.permission.reply({
+      await currentClient.permission.reply({
         sessionID: targetSessionID,
         requestID: req.id,
         decision,
       });
+      if (stopped || activeClient !== currentClient) return;
       resolvedPermissionIds.add(req.id);
       if (latestSyncState) {
         reconcilePendingPrompts(latestSyncState);
@@ -1401,6 +2242,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         permissionState = null;
       }
     } catch (err) {
+      if (stopped || activeClient !== currentClient) return;
       permissionState = {
         ...permissionState,
         submitting: false,
@@ -1453,6 +2295,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   }
 
   async function handleFormAction(action: KeyAction): Promise<void> {
+    const currentClient = activeClient;
     if (!formState) return;
     const res = applyFormKeyAction(formState, action);
 
@@ -1462,7 +2305,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         targetForm.sessionID && targetForm.sessionID !== 'global'
           ? targetForm.sessionID
           : activeSessionId;
-      if (!targetSessionID) {
+      if (!currentClient || !targetSessionID) {
         formState = null;
         render();
         return;
@@ -1470,10 +2313,11 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       formState = { ...res.state, submitting: true, error: undefined };
       render();
       try {
-        await client.session.form.cancel({
+        await currentClient.session.form.cancel({
           sessionID: targetSessionID,
           formID: targetForm.id,
         });
+        if (stopped || activeClient !== currentClient) return;
         resolvedFormIds.add(targetForm.id);
         if (latestSyncState) {
           reconcilePendingPrompts(latestSyncState);
@@ -1481,6 +2325,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
           formState = null;
         }
       } catch (err) {
+        if (stopped || activeClient !== currentClient) return;
         formState = {
           ...res.state,
           submitting: false,
@@ -1497,15 +2342,16 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         targetForm.sessionID && targetForm.sessionID !== 'global'
           ? targetForm.sessionID
           : activeSessionId;
-      if (!targetSessionID) return;
+      if (!currentClient || !targetSessionID) return;
       formState = { ...res.state, submitting: true, error: undefined };
       render();
       try {
-        await client.session.form.reply({
+        await currentClient.session.form.reply({
           sessionID: targetSessionID,
           formID: targetForm.id,
           answer: res.submitted,
         });
+        if (stopped || activeClient !== currentClient) return;
         resolvedFormIds.add(targetForm.id);
         if (latestSyncState) {
           reconcilePendingPrompts(latestSyncState);
@@ -1513,6 +2359,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
           formState = null;
         }
       } catch (err) {
+        if (stopped || activeClient !== currentClient) return;
         formState = {
           ...res.state,
           submitting: false,
@@ -1530,7 +2377,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   async function handlePickerAction(action: KeyAction): Promise<void> {
     if (!pickerState) return;
     const count = pickerState.items.length;
-    const bodyRows = Math.max(1, renderer.getSize(options.terminalSize).rows - 2);
+    const bodyRows = getListBodyRows();
 
     if (action.type === 'back' || action.type === 'interrupt') {
       pickerState = null;
@@ -1587,7 +2434,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
 
   async function handleSessionsAction(action: KeyAction): Promise<void> {
     const count = sessionsData.length;
-    const bodyRows = Math.max(1, renderer.getSize(options.terminalSize).rows - 2);
+    const bodyRows = getListBodyRows();
 
     switch (action.type) {
       case 'nav_up':
@@ -1643,11 +2490,13 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       case 'new_session':
         await createAndOpenSession();
         return;
-      case 'back':
-        if (activeSessionId) {
-          view = 'chat';
-          render();
+      case 'input':
+        if (action.text === 's' || action.text === 'S') {
+          await switchToConnect();
         }
+        return;
+      case 'back':
+        await switchToConnect();
         return;
       case 'interrupt':
         await stop();
@@ -1658,11 +2507,14 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   }
 
   async function interruptActiveSession(): Promise<void> {
-    if (!activeSessionId) return;
+    const currentClient = activeClient;
+    if (!currentClient || !activeSessionId) return;
     try {
-      await client.session.interrupt({ sessionID: activeSessionId });
+      await currentClient.session.interrupt({ sessionID: activeSessionId });
+      if (stopped || activeClient !== currentClient) return;
       chatState = { ...chatState, notice: undefined };
     } catch (err) {
+      if (stopped || activeClient !== currentClient) return;
       chatState = { ...chatState, notice: `Err: ${getErrorMessage(err)}` };
     }
     render();
@@ -1702,8 +2554,9 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         return;
 
       case 'submit': {
+        const currentClient = activeClient;
         const text = chatState.input.text;
-        if (text.trim().length === 0 || !activeSessionId) {
+        if (!currentClient || text.trim().length === 0 || !activeSessionId) {
           return;
         }
         const prevInput = chatState.input;
@@ -1715,11 +2568,12 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         };
         render();
         try {
-          await client.session.prompt({
+          await currentClient.session.prompt({
             sessionID: activeSessionId,
             text,
           });
         } catch (err) {
+          if (stopped || activeClient !== currentClient) return;
           chatState = {
             ...chatState,
             input: chatState.input.text.length === 0 ? prevInput : chatState.input,
@@ -1771,13 +2625,21 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       return;
     }
     if (action.type === 'redraw') {
+      tuiConnectPrevLines = undefined;
       renderer.invalidate();
       render();
       return;
     }
+    if (action.type === 'switch_server') {
+      await switchToConnect();
+      return;
+    }
 
-    const context = getActiveKeyContext(getState());
+    const context = getGuiKeyContext(getState());
     switch (context) {
+      case 'connect':
+        await handleConnectAction(action);
+        return;
       case 'sessions':
         await handleSessionsAction(action);
         return;
@@ -1806,11 +2668,22 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     return actionChain;
   }
 
+  async function pollDisplayEvents(): Promise<void> {
+    if (stopped || !displayBackend?.pollEvents) {
+      return;
+    }
+    const context = getGuiKeyContext(getState());
+    const actions = displayBackend.pollEvents(context);
+    if (actions.length > 0) {
+      await enqueueActions(actions);
+    }
+  }
+
   const onStdinData = (chunk: Uint8Array | string) => {
     if (stopped) return;
     clearEscTimer();
 
-    const context = getActiveKeyContext(getState());
+    const context = getGuiKeyContext(getState());
     const actions = keyParser.feed(chunk, context);
     if (actions.length > 0) {
       void enqueueActions(actions);
@@ -1820,7 +2693,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       escTimer = setTimeout(() => {
         escTimer = undefined;
         if (stopped) return;
-        const flushed = keyParser.flush(getActiveKeyContext(getState()));
+        const flushed = keyParser.flush(getGuiKeyContext(getState()));
         if (flushed.length > 0) {
           void enqueueActions(flushed);
         }
@@ -1831,7 +2704,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   const onStdinEnd = () => {
     if (stopped) return;
     clearEscTimer();
-    const flushed = keyParser.flush(getActiveKeyContext(getState()));
+    const flushed = keyParser.flush(getGuiKeyContext(getState()));
     if (flushed.length > 0) {
       void enqueueActions(flushed).then(() => stop());
     } else {
@@ -1841,6 +2714,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
 
   const onResize = () => {
     if (stopped) return;
+    tuiConnectPrevLines = undefined;
     renderer.invalidate();
     render();
   };
@@ -1903,18 +2777,43 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     if (started || stopped) return;
     started = true;
 
-    renderer.enter();
+    if (!displayBackend) {
+      renderer.enter();
+    }
     attachListeners();
+    if (
+      displayBackend?.pollEvents &&
+      (displayBackend.kind === 'sdl2' ||
+        (options.pollIntervalMs !== undefined && options.pollIntervalMs > 0))
+    ) {
+      const intervalMs = Math.max(
+        1,
+        options.pollIntervalMs ?? DEFAULT_SDL_POLL_INTERVAL_MS,
+      );
+      pollTimer = setInterval(() => {
+        void pollDisplayEvents();
+      }, intervalMs);
+    }
     render();
 
+    if (view === 'connect' || !activeClient) {
+      return;
+    }
+
+    const startClient = activeClient;
     try {
-      await client.server.info();
-      if (stopped) return;
+      const info = await startClient.server.info();
+      if (stopped || view === 'connect' || activeClient !== startClient) return;
+      serverInfoLabel = info?.version ? `v${info.version}` : undefined;
       connection = 'connected';
       connectionError = undefined;
     } catch (err) {
-      if (stopped) return;
+      if (stopped || view === 'connect' || activeClient !== startClient) return;
       const message = getErrorMessage(err);
+      if (options.fallbackToConnectOnError) {
+        await switchToConnect(message);
+        return;
+      }
       connection = 'error';
       connectionError = message;
       sessionsLoading = false;
@@ -1923,63 +2822,23 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       return;
     }
 
-    const [sessionsRes, modelsRes, defaultModelRes, agentsRes] = await Promise.allSettled([
-      client.session.list(),
-      client.model.list(),
-      client.model.default(),
-      client.agent.list(),
-    ]);
-
-    if (stopped) return;
-
-    sessionsLoading = false;
-    if (sessionsRes.status === 'fulfilled') {
-      sessionsData = [...sessionsRes.value.data];
-      sessionsError = undefined;
-    } else {
-      sessionsError = getErrorMessage(sessionsRes.reason);
-    }
-
-    if (modelsRes.status === 'fulfilled') {
-      const enabled = modelsRes.value.data.filter((m) => m.enabled);
-      modelsData = enabled.length > 0 ? enabled : [...modelsRes.value.data];
-    }
-    if (defaultModelRes.status === 'fulfilled') {
-      defaultModel = defaultModelRes.value.data;
-    }
-    if (agentsRes.status === 'fulfilled') {
-      const visible = agentsRes.value.data.filter(
-        (a) => !a.hidden && a.mode !== 'subagent',
-      );
-      agentsData = visible.length > 0 ? visible : [...agentsRes.value.data];
-    }
-
-    if (options.initialSessionID) {
-      let targetInfo = sessionsData.find((s) => s.id === options.initialSessionID);
-      if (!targetInfo) {
-        try {
-          targetInfo = await client.session.get({
-            sessionID: options.initialSessionID,
-          });
-        } catch {
-          // Fall back to opening the session ID directly so SessionSync can surface errors.
-        }
-      }
-      if (!stopped) {
-        await openSession(options.initialSessionID, targetInfo);
-      }
-      return;
-    }
-
-    render();
+    await loadInitialServerData(startClient, options.initialSessionID);
   }
 
   async function stop(): Promise<void> {
     if (stopped) return;
     stopped = true;
     clearEscTimer();
+    if (pollTimer !== undefined) {
+      clearInterval(pollTimer);
+      pollTimer = undefined;
+    }
     detachListeners();
-    renderer.exit();
+    if (displayBackend) {
+      displayBackend.close();
+    } else {
+      renderer.exit();
+    }
     await stopActiveSync();
     options.onExit?.(0);
     resolveDone();
@@ -1992,11 +2851,13 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     render,
     getState,
     getLastFrame: () => lastFrame,
+    getCanvas: () => guiCanvas,
     dispatchKeyAction: (action) => enqueueActions([action]),
+    pollDisplayEvents,
   };
 }
 
-/** CLI entrypoint: parse args, load/connect profile, and run the terminal UI loop. */
+/** CLI entrypoint: parse args, resolve display backend, and run the UI loop. */
 export async function runCli(
   argv: readonly string[] = process.argv.slice(2),
   deps?: RunCliDeps,
@@ -2013,29 +2874,107 @@ export async function runCli(
     return 0;
   }
 
-  const config = loadProfiles({ path: args.profilesPath, env, cwd });
-  const { client, profileName, profile } = await connectProfileClient({
-    args,
-    config,
+  const resolvedProfilesPath = resolveProfilesPath(
+    args.profilesPath,
     env,
     cwd,
     homeDir,
-    fetch: deps?.fetch,
-    makeClient: deps?.makeClient,
+  );
+  let config = loadProfiles({ path: resolvedProfilesPath, env, cwd });
+  const resolvedDisplay = await resolveCliDisplay({
+    requestedMode: args.display,
+    env,
+    stdout,
+    overrideBackend: deps?.displayBackend,
   });
 
-  const app = createOpenCardApp({
-    client,
-    profileName,
-    profileTarget: profile.baseUrl,
-    dir: args.dir,
-    initialSessionID: args.sessionID,
-    stdin,
-    stdout,
-    signalTarget: deps?.signalTarget,
-    terminalSize: deps?.terminalSize,
-    escTimeoutMs: deps?.escTimeoutMs,
-  });
+  const shouldAutoConnect = Boolean(
+    args.profile || args.sessionID || args.pair || args.pairCode,
+  );
+
+  let app: OpenCardApp;
+  if (!shouldAutoConnect) {
+    app = createOpenCardApp({
+      initialView: 'connect',
+      profilesConfig: config,
+      profilesPath: resolvedProfilesPath,
+      env,
+      cwd,
+      homeDir,
+      fetch: deps?.fetch,
+      makeClient: deps?.makeClient,
+      dir: args.dir,
+      stdin,
+      stdout,
+      signalTarget: deps?.signalTarget,
+      terminalSize: deps?.terminalSize,
+      escTimeoutMs: deps?.escTimeoutMs,
+      displayBackend: resolvedDisplay.backend,
+      display: resolvedDisplay.mode,
+      canvas: deps?.canvas,
+      pollIntervalMs: deps?.pollIntervalMs,
+    });
+  } else {
+    try {
+      const connected = await connectProfileClient({
+        args,
+        config,
+        env,
+        cwd,
+        homeDir,
+        fetch: deps?.fetch,
+        makeClient: deps?.makeClient,
+      });
+      config = connected.config;
+      app = createOpenCardApp({
+        client: connected.client,
+        profileName: connected.profileName,
+        profileTarget: connected.profile.baseUrl,
+        fallbackToConnectOnError: true,
+        profilesConfig: config,
+        profilesPath: resolvedProfilesPath,
+        env,
+        cwd,
+        homeDir,
+        fetch: deps?.fetch,
+        makeClient: deps?.makeClient,
+        dir: args.dir,
+        initialSessionID: args.sessionID,
+        stdin,
+        stdout,
+        signalTarget: deps?.signalTarget,
+        terminalSize: deps?.terminalSize,
+        escTimeoutMs: deps?.escTimeoutMs,
+        displayBackend: resolvedDisplay.backend,
+        display: resolvedDisplay.mode,
+        canvas: deps?.canvas,
+        pollIntervalMs: deps?.pollIntervalMs,
+      });
+    } catch (err) {
+      app = createOpenCardApp({
+        initialView: 'connect',
+        profileName: args.profile,
+        initialConnectError: getErrorMessage(err),
+        profilesConfig: config,
+        profilesPath: resolvedProfilesPath,
+        env,
+        cwd,
+        homeDir,
+        fetch: deps?.fetch,
+        makeClient: deps?.makeClient,
+        dir: args.dir,
+        stdin,
+        stdout,
+        signalTarget: deps?.signalTarget,
+        terminalSize: deps?.terminalSize,
+        escTimeoutMs: deps?.escTimeoutMs,
+        displayBackend: resolvedDisplay.backend,
+        display: resolvedDisplay.mode,
+        canvas: deps?.canvas,
+        pollIntervalMs: deps?.pollIntervalMs,
+      });
+    }
+  }
 
   await app.start();
   await app.done;

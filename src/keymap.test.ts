@@ -148,3 +148,41 @@ test('handles split UTF-8 bytes, OSC sequences, and unbound Alt keys safely', ()
   assert.ok(KEY_BINDINGS.length > 0);
   assert.ok(getBindingLabels('newline').includes('Alt+Enter'));
 });
+
+test('resolves switch_server globally and keeps connect input free of option/list collisions', () => {
+  const parser = new KeyParser('chat');
+  assert.deepEqual(parser.feed('\x1bg\x07'), [
+    { type: 'switch_server' },
+    { type: 'switch_server' },
+  ]);
+  assert.deepEqual(getBindingLabels('switch_server'), ['Alt+g', 'Ctrl+G']);
+
+  parser.setContext('connect');
+  assert.deepEqual(parser.feed('http://100.64.0.10:49374'), [
+    { type: 'input', text: 'http://100.64.0.10:49374' },
+  ]);
+  assert.deepEqual(parser.feed('0123456789ynajkq'), [
+    { type: 'input', text: '0123456789ynajkq' },
+  ]);
+
+  assert.deepEqual(parser.feed('\t\x1b[Z\x1b[A\x1bOA\x1b[B\x1bOB\r\n'), [
+    { type: 'cycle_option', direction: 1 },
+    { type: 'cycle_option', direction: -1 },
+    { type: 'nav_up' },
+    { type: 'nav_up' },
+    { type: 'nav_down' },
+    { type: 'nav_down' },
+    { type: 'submit' },
+  ]);
+
+  assert.deepEqual(parser.feed('\x1b'), []);
+  assert.deepEqual(parser.flush(), [{ type: 'back' }]);
+  assert.deepEqual(resolveKeySequence('\x1b', 'connect'), { type: 'back' });
+  assert.deepEqual(resolveKeySequence('\x1b1', 'connect'), {
+    type: 'select_option',
+    index: 0,
+  });
+  assert.deepEqual(resolveKeySequence('\x1bg', 'connect'), {
+    type: 'switch_server',
+  });
+});

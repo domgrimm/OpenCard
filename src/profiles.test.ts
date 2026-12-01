@@ -6,6 +6,13 @@ import { describe, it } from "node:test";
 import {
   DEFAULT_LOCAL_BASE_URL,
   PROFILES_FILE_MODE,
+  TOKEN_DIR_MODE,
+  TOKEN_FILE_MODE,
+  TOKENS_DIR_NAME,
+  createDefaultProfilesConfig,
+  defaultTokenFilePath,
+  deleteProfile,
+  getProfileTokenSummary,
   listProfiles,
   loadProfiles,
   resolveAuthHeader,
@@ -14,7 +21,9 @@ import {
   resolveProfilesPath,
   saveProfiles,
   selectProfile,
+  upsertProfile,
   validateProfilesConfig,
+  writeProfileTokenFile,
 } from "./profiles.ts";
 
 describe("profiles", () => {
@@ -179,5 +188,214 @@ describe("profiles", () => {
 
     assert.equal(selectProfile(config, "tailscale").profile.kind, "tailscale");
     assert.throws(() => selectProfile(config, "missing"), /Unknown profile "missing"/);
+  });
+
+  it("resolves defaultTokenFilePath and sanitizes unsafe profile names", () => {
+    assert.equal(TOKENS_DIR_NAME, "tokens");
+    assert.equal(TOKEN_DIR_MODE, 0o700);
+    assert.equal(TOKEN_FILE_MODE, 0o600);
+
+    const profilesPath = "/tmp/opencard-cfg/profiles.json";
+    assert.equal(
+      defaultTokenFilePath("tailscale", profilesPath),
+      "/tmp/opencard-cfg/tokens/tailscale.token",
+    );
+    assert.equal(
+      defaultTokenFilePath("../my prod/server", profilesPath),
+      "/tmp/opencard-cfg/tokens/my-prod-server.token",
+    );
+    assert.equal(
+      defaultTokenFilePath("..", profilesPath),
+      "/tmp/opencard-cfg/tokens/profile.token",
+    );
+    assert.throws(
+      () => defaultTokenFilePath("   ", profilesPath),
+      /non-empty string/,
+    );
+  });
+
+  it("writes token files atomically with 0o700 dir and 0o600 file modes", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencard-token-write-"));
+    try {
+      const profilesPath = path.join(tmpDir, "profiles.json");
+      assert.throws(
+        () => writeProfileTokenFile("prod", "", { profilesPath }),
+        /must not be empty/,
+      );
+      assert.throws(
+        () => writeProfileTokenFile("prod", "   \n", { profilesPath }),
+        /must not be empty/,
+      );
+      assert.throws(
+        () => writeProfileTokenFile("prod", "bad\nsecret", { profilesPath }),
+        /newline or NUL/,
+      );
+
+      const tokenPath = writeProfileTokenFile("prod", "super-secret-value\n", {
+        profilesPath,
+      });
+      assert.equal(tokenPath, path.join(tmpDir, "tokens", "prod.token"));
+
+      const dirStat = fs.statSync(path.dirname(tokenPath));
+      assert.equal(dirStat.mode & 0o777, TOKEN_DIR_MODE);
+      const fileStat = fs.statSync(tokenPath);
+      assert.equal(fileStat.mode & 0o777, TOKEN_FILE_MODE);
+      assert.equal(fs.readFileSync(tokenPath, "utf8"), "super-secret-value\n");
+
+      const header = resolveAuthHeader({ kind: "bearer", file: tokenPath }, {});
+      assert.equal(header, "Bearer super-secret-value");
+
+      const customHomeToken = writeProfileTokenFile("custom", "pw-xyz", {
+        tokenPath: "~/.config/opencard/tokens/custom.token",
+        homeDir: tmpDir,
+      });
+      assert.equal(
+        customHomeToken,
+        path.join(tmpDir, ".config", "opencard", "tokens", "custom.token"),
+      );
+      assert.equal(fs.statSync(customHomeToken).mode & 0o777, TOKEN_FILE_MODE);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("upserts and deletes profiles immutably while keeping profiles.json free of secrets", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencard-upsert-"));
+    try {
+      const profilesPath = path.join(tmpDir, "profiles.json");
+      const base = createDefaultProfilesConfig();
+      const tokenPath = writeProfileTokenFile("workstation", "top-secret-99", {
+        profilesPath,
+      });
+
+      const added = upsertProfile(
+        base,
+        "workstation",
+        {
+          kind: "tailscale",
+          baseUrl: "http://100.64.0.10:49374/",
+          tokenRef: { kind: "bearer", file: tokenPath },
+        },
+        true,
+      );
+
+      // Input config is not mutated.
+      assert.equal(base.defaultProfile, "local");
+      assert.equal(base.profiles.workstation, undefined);
+
+      assert.equal(added.defaultProfile, "workstation");
+      assert.equal(added.profiles.workstation?.baseUrl, "http://100.64.0.10:49374");
+
+      saveProfiles(added, { path: profilesPath });
+      const persistedText = fs.readFileSync(profilesPath, "utf8");
+      assert.equal(persistedText.includes("top-secret-99"), false);
+
+      assert.throws(
+        () =>
+          upsertProfile(base, "bad", {
+            kind: "tailscale",
+            baseUrl: "http://100.64.0.10:49374",
+            tokenRef: { kind: "bearer", file: tokenPath },
+            headers: { Authorization: "Bearer raw-secret" },
+          }),
+        /must not store a literal Authorization header/,
+      );
+
+      const afterDeleteDefault = deleteProfile(added, "workstation");
+      assert.equal(afterDeleteDefault.defaultProfile, "local");
+      assert.equal(afterDeleteDefault.profiles.workstation, undefined);
+
+      assert.throws(
+        () => deleteProfile(afterDeleteDefault, "local"),
+        /last remaining profile/,
+      );
+      assert.throws(
+        () => deleteProfile(afterDeleteDefault, "missing"),
+        /Unknown profile "missing"/,
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("summarizes profile token status without exposing raw secrets", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "opencard-summary-"));
+    try {
+      const noneSummary = getProfileTokenSummary({
+        kind: "local",
+        baseUrl: DEFAULT_LOCAL_BASE_URL,
+      });
+      assert.deepEqual(noneSummary, {
+        configured: false,
+        kind: "none",
+        label: "none",
+      });
+
+      const envSet = getProfileTokenSummary(
+        {
+          kind: "local",
+          baseUrl: DEFAULT_LOCAL_BASE_URL,
+          tokenRef: { kind: "basic", env: "OPENCODE_PASSWORD", username: "opencode" },
+        },
+        { OPENCODE_PASSWORD: "very-secret-password" },
+      );
+      assert.deepEqual(envSet, {
+        configured: true,
+        kind: "basic",
+        label: "env:OPENCODE_PASSWORD (set)",
+      });
+      assert.equal(envSet.label.includes("very-secret-password"), false);
+
+      const envMissing = getProfileTokenSummary(
+        {
+          kind: "local",
+          baseUrl: DEFAULT_LOCAL_BASE_URL,
+          tokenRef: { kind: "basic", env: "OPENCODE_PASSWORD" },
+        },
+        {},
+      );
+      assert.deepEqual(envMissing, {
+        configured: false,
+        kind: "basic",
+        label: "env:OPENCODE_PASSWORD (missing)",
+      });
+
+      const tokenPath = writeProfileTokenFile("prod", "file-secret-xyz", {
+        tokenPath: "~/.config/opencard/tokens/prod.token",
+        homeDir: tmpDir,
+      });
+      const fileSaved = getProfileTokenSummary(
+        {
+          kind: "reverse-proxy",
+          baseUrl: "https://opencode.example.com",
+          tokenRef: { kind: "bearer", file: tokenPath },
+        },
+        {},
+        tmpDir,
+      );
+      assert.deepEqual(fileSaved, {
+        configured: true,
+        kind: "bearer",
+        label: "file:~/.config/opencard/tokens/prod.token (saved)",
+      });
+      assert.equal(fileSaved.label.includes("file-secret-xyz"), false);
+
+      const fileMissing = getProfileTokenSummary(
+        {
+          kind: "reverse-proxy",
+          baseUrl: "https://opencode.example.com",
+          tokenRef: { kind: "bearer", file: "~/.config/opencard/tokens/absent.token" },
+        },
+        {},
+        tmpDir,
+      );
+      assert.deepEqual(fileMissing, {
+        configured: false,
+        kind: "bearer",
+        label: "file:~/.config/opencard/tokens/absent.token (missing)",
+      });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

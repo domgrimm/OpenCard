@@ -7,7 +7,13 @@
  * tuning is a single-table edit.
  */
 
-export type KeyContext = 'chat' | 'permission' | 'form' | 'sessions' | 'picker';
+export type KeyContext =
+  | 'connect'
+  | 'chat'
+  | 'permission'
+  | 'form'
+  | 'sessions'
+  | 'picker';
 
 export type KeyAction =
   | { type: 'input'; text: string }
@@ -32,6 +38,7 @@ export type KeyAction =
   | { type: 'select_option'; index: number }
   | { type: 'interrupt' }
   | { type: 'back' }
+  | { type: 'switch_server' }
   | { type: 'session_list' }
   | { type: 'new_session' }
   | { type: 'pick_model' }
@@ -54,6 +61,14 @@ export interface KeyBinding {
 /** Recommended wait before treating a bare trailing ESC (0x1b) as the Esc key. */
 export const DEFAULT_ESC_TIMEOUT_MS = 50;
 
+const NAV_CONTEXTS: readonly KeyContext[] = [
+  'connect',
+  'permission',
+  'form',
+  'sessions',
+  'picker',
+];
+
 const LIST_AND_PROMPT_CONTEXTS: readonly KeyContext[] = [
   'permission',
   'form',
@@ -67,6 +82,12 @@ const INTERRUPT_ON_ESC_CONTEXTS: readonly KeyContext[] = [
   'chat',
   'permission',
   'form',
+];
+
+const BACK_ON_ESC_CONTEXTS: readonly KeyContext[] = [
+  'connect',
+  'sessions',
+  'picker',
 ];
 
 const OPTION_DIGIT_BINDINGS: readonly KeyBinding[] = Array.from(
@@ -146,10 +167,10 @@ export const KEY_BINDINGS: readonly KeyBinding[] = [
   { sequence: '\x1bOB', label: 'Down', action: { type: 'scroll_down' }, contexts: ['chat'] },
 
   // Option & list navigation
-  { sequence: '\x1b[A', label: 'Up', action: { type: 'nav_up' }, contexts: LIST_AND_PROMPT_CONTEXTS },
-  { sequence: '\x1bOA', label: 'Up', action: { type: 'nav_up' }, contexts: LIST_AND_PROMPT_CONTEXTS },
-  { sequence: '\x1b[B', label: 'Down', action: { type: 'nav_down' }, contexts: LIST_AND_PROMPT_CONTEXTS },
-  { sequence: '\x1bOB', label: 'Down', action: { type: 'nav_down' }, contexts: LIST_AND_PROMPT_CONTEXTS },
+  { sequence: '\x1b[A', label: 'Up', action: { type: 'nav_up' }, contexts: NAV_CONTEXTS },
+  { sequence: '\x1bOA', label: 'Up', action: { type: 'nav_up' }, contexts: NAV_CONTEXTS },
+  { sequence: '\x1b[B', label: 'Down', action: { type: 'nav_down' }, contexts: NAV_CONTEXTS },
+  { sequence: '\x1bOB', label: 'Down', action: { type: 'nav_down' }, contexts: NAV_CONTEXTS },
   { sequence: 'k', label: 'k', action: { type: 'nav_up' }, contexts: LIST_ONLY_CONTEXTS },
   { sequence: 'j', label: 'j', action: { type: 'nav_down' }, contexts: LIST_ONLY_CONTEXTS },
   { sequence: '\t', label: 'Tab', action: { type: 'cycle_option', direction: 1 } },
@@ -169,9 +190,11 @@ export const KEY_BINDINGS: readonly KeyBinding[] = [
   // Interrupt & back
   { sequence: '\x03', label: 'Ctrl+C', action: { type: 'interrupt' } },
   { sequence: '\x1b', label: 'Esc', action: { type: 'interrupt' }, contexts: INTERRUPT_ON_ESC_CONTEXTS },
-  { sequence: '\x1b', label: 'Esc', action: { type: 'back' }, contexts: LIST_ONLY_CONTEXTS },
+  { sequence: '\x1b', label: 'Esc', action: { type: 'back' }, contexts: BACK_ON_ESC_CONTEXTS },
 
   // Session, picker & application controls (Ctrl+B / Alt+s avoid XON/XOFF stalls)
+  { sequence: '\x1bg', label: 'Alt+g', action: { type: 'switch_server' } },
+  { sequence: '\x07', label: 'Ctrl+G', action: { type: 'switch_server' } },
   { sequence: '\x02', label: 'Ctrl+B', action: { type: 'session_list' } },
   { sequence: '\x1bs', label: 'Alt+s', action: { type: 'session_list' } },
   { sequence: '\x13', label: 'Ctrl+S', action: { type: 'session_list' } },

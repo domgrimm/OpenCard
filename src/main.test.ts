@@ -31,14 +31,18 @@ import type {
 import {
   connectProfileClient,
   createOpenCardApp,
+  formatHelpText,
   mapSnapshotToUiState,
   mapSessionSyncToChatState,
   parseArgs,
+  resolveCliDisplay,
   runCli,
   type SignalTargetLike,
   type StdinStreamLike,
   type StdoutStreamLike,
 } from './main.ts';
+import { createMemoryBackend } from './gui/backend.ts';
+import { PixelCanvas } from './gui/canvas.ts';
 import {
   createDefaultProfilesConfig,
   loadProfiles,
@@ -383,6 +387,8 @@ describe('main CLI arg parsing and pairing', () => {
   it('parses CLI flags and env defaults cleanly', () => {
     const parsed = parseArgs(
       [
+        '--display',
+        'sdl',
         '--profile',
         'tailscale',
         '--profiles=./custom.json',
@@ -394,10 +400,15 @@ describe('main CLI arg parsing and pairing', () => {
         '--token-file',
         '~/.config/opencard/ts.token',
       ],
-      { OPENCARD_PROFILE: 'ignored', OPENCARD_PROFILES: './env.json' },
+      {
+        OPENCARD_DISPLAY: 'tui',
+        OPENCARD_PROFILE: 'ignored',
+        OPENCARD_PROFILES: './env.json',
+      },
       '/tmp/workspace',
     );
 
+    assert.equal(parsed.display, 'sdl');
     assert.equal(parsed.profile, 'tailscale');
     assert.equal(parsed.profilesPath, './custom.json');
     assert.equal(parsed.dir, '/tmp/workspace/sub/repo');
@@ -408,16 +419,25 @@ describe('main CLI arg parsing and pairing', () => {
 
     const fromEnv = parseArgs(
       [],
-      { OPENCARD_PROFILE: 'ssh-tunnel', OPENCARD_PROFILES: '/etc/opencard.json' },
+      {
+        OPENCARD_DISPLAY: 'fb',
+        OPENCARD_PROFILE: 'ssh-tunnel',
+        OPENCARD_PROFILES: '/etc/opencard.json',
+      },
       '/work',
     );
+    assert.equal(fromEnv.display, 'fb');
     assert.equal(fromEnv.profile, 'ssh-tunnel');
     assert.equal(fromEnv.profilesPath, '/etc/opencard.json');
     assert.equal(fromEnv.dir, '/work');
 
+    const defaultDisplay = parseArgs([], {}, '/work');
+    assert.equal(defaultDisplay.display, 'auto');
+
     const helpArgs = parseArgs(['-h'], {}, '/work');
     assert.equal(helpArgs.help, true);
 
+    assert.throws(() => parseArgs(['--display', 'bogus'], {}, '/work'), /Invalid --display/);
     assert.throws(() => parseArgs(['--unknown'], {}, '/work'), /Unknown argument/);
     assert.throws(() => parseArgs(['--profile'], {}, '/work'), /Missing value/);
   });
@@ -427,8 +447,12 @@ describe('main CLI arg parsing and pairing', () => {
     const stdin = new FakeStdin();
     const code = await runCli(['--help'], { stdin, stdout });
     assert.equal(code, 0);
-    assert.match(stdout.chunks.join(''), /Usage:/);
-    assert.match(stdout.chunks.join(''), /--pair-code/);
+    const out = stdout.chunks.join('');
+    assert.match(out, /Usage:/);
+    assert.match(out, /--display/);
+    assert.match(out, /OPENCARD_DISPLAY/);
+    assert.match(out, /--pair-code/);
+    assert.equal(out, formatHelpText());
   });
 
   it('redeems pairing code into 0o600 token file without storing raw secrets in profiles.json', async () => {
@@ -839,5 +863,634 @@ describe('OpenCardApp end-to-end key action and lifecycle handling', () => {
 
     await app.stop();
     await app.done;
+  });
+});
+
+function createRawClientSpy(options?: {
+  serverInfoError?: Error;
+  sessions?: SessionInfo[];
+  models?: ModelInfo[];
+  agents?: AgentInfo[];
+  pairToken?: string;
+}) {
+  const captured: Array<{ baseUrl?: string; headers?: Record<string, string> }> = [];
+  const calls = {
+    serverInfo: 0,
+    serverConnect: [] as Array<{ code: string }>,
+    sessionList: 0,
+    prompts: [] as SessionPromptInput[],
+  };
+  const sessions = [...(options?.sessions ?? [makeSession('sess-1', 'Remote Chat')])];
+  const models = options?.models ?? [
+    makeModel('anthropic', 'claude-sonnet-4', 'Claude Sonnet 4'),
+  ];
+  const agents = options?.agents ?? [makeAgent('build', 'build', 'Builder')];
+
+  const makeClient = (clientOpts: {
+    baseUrl?: string;
+    headers?: RequestInit['headers'];
+  }): OpenCodeClient => {
+    const hdrObj: Record<string, string> = {};
+    if (clientOpts.headers) {
+      new Headers(clientOpts.headers).forEach((v, k) => {
+        hdrObj[k] = v;
+      });
+    }
+    captured.push({ baseUrl: clientOpts.baseUrl, headers: hdrObj });
+
+    return {
+      server: {
+        info: async () => {
+          calls.serverInfo += 1;
+          if (options?.serverInfoError) {
+            throw options.serverInfoError;
+          }
+          return {
+            version: '2.4.3',
+            pid: 42,
+            urls: [clientOpts.baseUrl ?? 'http://127.0.0.1:4096'],
+            paths: { tmp: '/tmp' },
+          };
+        },
+        pair: async () => ({ code: '654321', expires_in: 300 }),
+        connect: async (input: { code: string }) => {
+          calls.serverConnect.push(input);
+          return { token: options?.pairToken ?? 'redeemed-tok-999' };
+        },
+      },
+      session: {
+        list: async () => {
+          calls.sessionList += 1;
+          return { data: sessions, cursor: {} };
+        },
+        create: async () => {
+          const created = makeSession(`sess-${sessions.length + 1}`, 'Created');
+          sessions.unshift(created);
+          return created;
+        },
+        get: async ({ sessionID }: { sessionID: string }) => {
+          const found = sessions.find((s) => s.id === sessionID);
+          if (!found) throw new Error(`Not found: ${sessionID}`);
+          return found;
+        },
+        remove: async () => {},
+        prompt: async (input: SessionPromptInput) => {
+          calls.prompts.push(input);
+          return {
+            id: 'inbox-1',
+            sessionID: input.sessionID,
+            time: { created: Date.now() },
+            type: 'user',
+            payload: { text: input.text },
+            delivery: 'steer',
+          };
+        },
+        interrupt: async () => ({ interrupted: true }),
+        switchModel: async () => {},
+        switchAgent: async () => {},
+        form: {
+          list: async () => [],
+          reply: async () => {},
+          cancel: async () => {},
+        },
+      },
+      message: {
+        list: async () => ({ data: [], cursor: {} }),
+      },
+      permission: {
+        list: async () => [],
+        request: { list: async () => ({ location: { directory: '/work' }, data: [] }) },
+        reply: async () => {},
+      },
+      form: {
+        list: async () => ({ location: { directory: '/work' }, data: [] }),
+      },
+      model: {
+        list: async () => ({ location: { directory: '/work' }, data: models }),
+        default: async () => ({ location: { directory: '/work' }, data: models[0] ?? null }),
+      },
+      agent: {
+        list: async () => ({ location: { directory: '/work' }, data: agents }),
+      },
+      event: {
+        subscribe: async function* () {},
+      },
+    } as unknown as OpenCodeClient;
+  };
+
+  return { makeClient, captured, calls };
+}
+
+describe('native GUI, --display, in-app connect login, and switch_server', () => {
+  it('resolves display auto fallback to tui when SDL2 and fbdev are unavailable', async () => {
+    const resolvedTui = await resolveCliDisplay({
+      requestedMode: 'auto',
+      env: { DISPLAY: ':0' },
+      stdout: new FakeStdout(40, 13),
+      detectKind: () => 'sdl',
+      createSdl2: async () => {
+        throw new Error('libSDL2-2.0.so.0 missing');
+      },
+    });
+    assert.equal(resolvedTui.mode, 'tui');
+    assert.equal(resolvedTui.backend, undefined);
+
+    const resolvedHeadless = await resolveCliDisplay({
+      requestedMode: 'auto',
+      env: {},
+      stdout: { isTTY: false, write: () => true },
+      detectKind: () => 'fb',
+      createFbdev: () => {
+        throw new Error('permission denied');
+      },
+    });
+    assert.equal(resolvedHeadless.mode, 'headless');
+    assert.equal(resolvedHeadless.backend?.kind, 'memory');
+    resolvedHeadless.backend?.close();
+  });
+
+  it('launches into connect view by default in runCli and falls back to connect on failed --profile', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencard-gui-startup-'));
+    try {
+      const profilesPath = path.join(tmpDir, 'profiles.json');
+      const cfg = createDefaultProfilesConfig();
+      cfg.profiles.remote = {
+        kind: 'tailscale',
+        baseUrl: 'http://100.64.0.9:4096',
+        tokenRef: { kind: 'bearer', env: 'MISSING_TOK' },
+      };
+      saveProfiles(cfg, { path: profilesPath });
+
+      // 1. No --profile -> opens connect view immediately without hitting server.info()
+      const mem1 = createMemoryBackend();
+      const stdin1 = new FakeStdin(true);
+      const stdout1 = new FakeStdout(40, 13);
+      const spy1 = createRawClientSpy();
+      const cli1 = runCli(['--display', 'headless', '--profiles', profilesPath], {
+        env: {},
+        cwd: tmpDir,
+        homeDir: tmpDir,
+        stdin: stdin1,
+        stdout: stdout1,
+        displayBackend: mem1,
+        makeClient: spy1.makeClient,
+      });
+
+      await flushMicrotasks();
+      assert.equal(spy1.calls.serverInfo, 0);
+      assert.ok(mem1.framesPresented >= 1);
+      assert.ok(mem1.lastPixels !== null);
+      stdin1.pushBytes('\x04'); // Ctrl+D quit
+      assert.equal(await cli1, 0);
+      assert.equal(mem1.closed, true);
+
+      // 2. Explicit --profile whose server.info() fails -> falls back to connect with that profile + error
+      const mem2 = createMemoryBackend();
+      const stdin2 = new FakeStdin(true);
+      const stdout2 = new FakeStdout(40, 13);
+      const spy2 = createRawClientSpy({
+        serverInfoError: new Error('ECONNREFUSED 100.64.0.9:4096'),
+      });
+      const cli2 = runCli(
+        ['--display', 'headless', '--profiles', profilesPath, '--profile', 'remote'],
+        {
+          env: {},
+          cwd: tmpDir,
+          homeDir: tmpDir,
+          stdin: stdin2,
+          stdout: stdout2,
+          displayBackend: mem2,
+          makeClient: spy2.makeClient,
+        },
+      );
+
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      assert.equal(spy2.calls.serverInfo, 1);
+      assert.ok(mem2.framesPresented >= 2);
+      // Pressing Ctrl+C quits from connect when not connected
+      stdin2.pushBytes('\x03');
+      assert.equal(await cli2, 0);
+
+      // 3. Unknown --profile name -> falls back to connect view instead of throwing/exiting
+      const mem3 = createMemoryBackend();
+      const stdin3 = new FakeStdin(true);
+      const cli3 = runCli(
+        ['--display', 'headless', '--profiles', profilesPath, '--profile', 'ghost'],
+        {
+          env: {},
+          cwd: tmpDir,
+          homeDir: tmpDir,
+          stdin: stdin3,
+          stdout: new FakeStdout(40, 13),
+          displayBackend: mem3,
+          makeClient: spy1.makeClient,
+        },
+      );
+      await flushMicrotasks();
+      assert.ok(mem3.framesPresented >= 1);
+      stdin3.pushBytes('\x04');
+      assert.equal(await cli3, 0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles in-app password/bearer login into 0o600 token file, keeps empty secret ref, and deletes profile', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencard-gui-login-'));
+    try {
+      const profilesPath = path.join(tmpDir, 'profiles.json');
+      const cfg = createDefaultProfilesConfig();
+      saveProfiles(cfg, { path: profilesPath });
+
+      const mem = createMemoryBackend();
+      const canvas = new PixelCanvas(320, 170);
+      const stdin = new FakeStdin(true);
+      const spy = createRawClientSpy();
+
+      const app = createOpenCardApp({
+        initialView: 'connect',
+        profilesConfig: loadProfiles({ path: profilesPath }),
+        profilesPath,
+        env: {},
+        cwd: tmpDir,
+        homeDir: tmpDir,
+        dir: tmpDir,
+        stdin,
+        stdout: new FakeStdout(40, 13),
+        displayBackend: mem,
+        canvas,
+        makeClient: spy.makeClient,
+        attachProcessSignals: false,
+      });
+
+      await app.start();
+      assert.equal(app.getState().view, 'connect');
+      assert.equal(app.getState().activeView, 'connect');
+      assert.equal(app.getCanvas()?.width, 320);
+      assert.equal(app.getCanvas()?.height, 170);
+
+      // Move from connectBtn -> testBtn -> deleteBtn -> profileSelect and cycle right to '+ New'
+      assert.equal(app.getState().connect.focus, 'connectBtn');
+      await app.dispatchKeyAction({ type: 'nav_down' }); // testBtn
+      await app.dispatchKeyAction({ type: 'nav_down' }); // deleteBtn
+      await app.dispatchKeyAction({ type: 'nav_down' }); // profileSelect
+      assert.equal(app.getState().connect.focus, 'profileSelect');
+      await app.dispatchKeyAction({ type: 'cursor_right' });
+      assert.equal(app.getState().connect.isNewProfile, true);
+
+      // Enter profileName = 'workstation'
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 });
+      assert.equal(app.getState().connect.focus, 'profileName');
+      await app.dispatchKeyAction({ type: 'input', text: 'workstation' });
+
+      // Skip kind (ssh-tunnel), edit baseUrl
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // kind
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // baseUrl
+      await app.dispatchKeyAction({ type: 'clear_line' });
+      await app.dispatchKeyAction({ type: 'input', text: 'https://oc.work.test' });
+
+      // authMethod is 'bearer' by default on + New; move to secret and enter token
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // authMethod
+      assert.equal(app.getState().connect.authMethod, 'bearer');
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // secret
+      await app.dispatchKeyAction({ type: 'input', text: 'bearer-secret-42' });
+
+      // Focus Test button first -> tests without saving files
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // connectBtn
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // testBtn
+      assert.equal(app.getState().connect.focus, 'testBtn');
+      await app.dispatchKeyAction({ type: 'submit' });
+      assert.equal(spy.calls.serverInfo, 1);
+      assert.equal(app.getState().view, 'connect');
+      assert.match(app.getState().connect.statusMessage ?? '', /Connected v2\.4\.3/);
+      assert.equal(fs.existsSync(path.join(tmpDir, 'tokens', 'workstation.token')), false);
+
+      // Focus Connect & Save -> writes 0o600 token file in 0o700 tokens/, secret-free profiles.json, transitions to sessions
+      await app.dispatchKeyAction({ type: 'cursor_left' }); // connectBtn
+      assert.equal(app.getState().connect.focus, 'connectBtn');
+      await app.dispatchKeyAction({ type: 'submit' });
+      await flushMicrotasks();
+
+      assert.equal(app.getState().view, 'sessions');
+      assert.equal(app.getState().profileName, 'workstation');
+      assert.equal(app.getState().sessions.items.length, 1);
+
+      const tokensDir = path.join(tmpDir, 'tokens');
+      const tokenFile = path.join(tokensDir, 'workstation.token');
+      assert.equal(fs.statSync(tokensDir).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o600);
+      assert.equal(fs.readFileSync(tokenFile, 'utf8').trim(), 'bearer-secret-42');
+
+      const savedProfilesRaw = fs.readFileSync(profilesPath, 'utf8');
+      assert.equal(savedProfilesRaw.includes('bearer-secret-42'), false);
+      assert.equal(fs.statSync(profilesPath).mode & 0o777, 0o600);
+
+      const reloaded = loadProfiles({ path: profilesPath });
+      assert.deepEqual(reloaded.profiles.workstation?.tokenRef, {
+        kind: 'bearer',
+        file: tokenFile,
+      });
+
+      // Return to connect via switch_server, leave secret empty, reconnect -> keeps existing tokenRef
+      await app.dispatchKeyAction({ type: 'switch_server' });
+      assert.equal(app.getState().view, 'connect');
+      assert.equal(app.getState().connect.profileName, 'workstation');
+      assert.equal(app.getState().connect.secret, '');
+      await app.dispatchKeyAction({ type: 'submit' }); // connectBtn is focused
+      await flushMicrotasks();
+      assert.equal(app.getState().view, 'sessions');
+      assert.equal(
+        spy.captured[spy.captured.length - 1]?.headers?.authorization,
+        'Bearer bearer-secret-42',
+      );
+      assert.deepEqual(loadProfiles({ path: profilesPath }).profiles.workstation?.tokenRef, {
+        kind: 'bearer',
+        file: tokenFile,
+      });
+
+      // Return to connect and delete 'workstation' profile
+      await app.dispatchKeyAction({ type: 'switch_server' });
+      await app.dispatchKeyAction({ type: 'cursor_left' }); // deleteBtn
+      assert.equal(app.getState().connect.focus, 'deleteBtn');
+      await app.dispatchKeyAction({ type: 'submit' });
+      assert.equal(app.getState().view, 'connect');
+      assert.equal(loadProfiles({ path: profilesPath }).profiles.workstation, undefined);
+
+      // Select local (basic auth), enter password, verify 0o600 token file with username 'opencode'
+      await app.dispatchKeyAction({ type: 'nav_down' }); // testBtn
+      await app.dispatchKeyAction({ type: 'nav_down' }); // deleteBtn
+      await app.dispatchKeyAction({ type: 'nav_down' }); // profileSelect
+      await app.dispatchKeyAction({ type: 'nav_down' }); // profileName
+      await app.dispatchKeyAction({ type: 'nav_down' }); // kind
+      await app.dispatchKeyAction({ type: 'nav_down' }); // baseUrl
+      await app.dispatchKeyAction({ type: 'nav_down' }); // authMethod
+      assert.equal(app.getState().connect.authMethod, 'basic');
+      await app.dispatchKeyAction({ type: 'nav_down' }); // secret
+      await app.dispatchKeyAction({ type: 'input', text: 'local-pass-123' });
+      await app.dispatchKeyAction({ type: 'nav_down' }); // connectBtn
+      await app.dispatchKeyAction({ type: 'submit' });
+      await flushMicrotasks();
+
+      assert.equal(app.getState().view, 'sessions');
+      const localTokenFile = path.join(tokensDir, 'local.token');
+      assert.equal(fs.statSync(localTokenFile).mode & 0o777, 0o600);
+      assert.equal(fs.readFileSync(localTokenFile, 'utf8').trim(), 'local-pass-123');
+      assert.deepEqual(loadProfiles({ path: profilesPath }).profiles.local?.tokenRef, {
+        kind: 'basic',
+        username: 'opencode',
+        file: localTokenFile,
+      });
+      assert.equal(
+        spy.captured[spy.captured.length - 1]?.headers?.authorization,
+        `Basic ${Buffer.from('opencode:local-pass-123').toString('base64')}`,
+      );
+
+      await app.stop();
+      await app.done;
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('stays in connect view with errorMessage set when in-app connect fails', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencard-gui-err-'));
+    try {
+      const profilesPath = path.join(tmpDir, 'profiles.json');
+      saveProfiles(createDefaultProfilesConfig(), { path: profilesPath });
+
+      const mem = createMemoryBackend();
+      const spy = createRawClientSpy({
+        serverInfoError: new Error('401 Unauthorized'),
+      });
+
+      const app = createOpenCardApp({
+        initialView: 'connect',
+        profilesConfig: loadProfiles({ path: profilesPath }),
+        profilesPath,
+        env: {},
+        cwd: tmpDir,
+        homeDir: tmpDir,
+        stdin: new FakeStdin(true),
+        stdout: new FakeStdout(40, 13),
+        displayBackend: mem,
+        makeClient: spy.makeClient,
+        attachProcessSignals: false,
+      });
+
+      await app.start();
+      await app.dispatchKeyAction({ type: 'submit' }); // connectBtn
+      await flushMicrotasks();
+      assert.equal(app.getState().view, 'connect');
+      assert.match(app.getState().connect.errorMessage ?? '', /401 Unauthorized/);
+
+      await app.stop();
+      await app.done;
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('redeems pairing code in connect view into 0o600 token file without consuming code on Test', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencard-gui-pair-'));
+    try {
+      const profilesPath = path.join(tmpDir, 'profiles.json');
+      saveProfiles(createDefaultProfilesConfig(), { path: profilesPath });
+
+      const mem = createMemoryBackend();
+      const spy = createRawClientSpy({ pairToken: 'paired-secret-token-xyz' });
+
+      const app = createOpenCardApp({
+        initialView: 'connect',
+        profilesConfig: loadProfiles({ path: profilesPath }),
+        profilesPath,
+        env: {},
+        cwd: tmpDir,
+        homeDir: tmpDir,
+        dir: tmpDir,
+        stdin: new FakeStdin(true),
+        stdout: new FakeStdout(40, 13),
+        displayBackend: mem,
+        makeClient: spy.makeClient,
+        attachProcessSignals: false,
+      });
+
+      await app.start();
+      // Select '+ New' slot (connectBtn -> testBtn -> deleteBtn -> profileSelect), set name 'tunnel', authMethod 'pair-code', secret 'PAIR-888'
+      await app.dispatchKeyAction({ type: 'nav_down' }); // testBtn
+      await app.dispatchKeyAction({ type: 'nav_down' }); // deleteBtn
+      await app.dispatchKeyAction({ type: 'nav_down' }); // profileSelect
+      await app.dispatchKeyAction({ type: 'cursor_right' }); // + New
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // profileName
+      await app.dispatchKeyAction({ type: 'input', text: 'tunnel' });
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // kind
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // baseUrl
+      await app.dispatchKeyAction({ type: 'clear_line' });
+      await app.dispatchKeyAction({ type: 'input', text: 'https://tunnel.example.test' });
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // authMethod ('bearer')
+      await app.dispatchKeyAction({ type: 'cursor_right' }); // 'pair-code'
+      assert.equal(app.getState().connect.authMethod, 'pair-code');
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // secret
+      await app.dispatchKeyAction({ type: 'input', text: 'PAIR-888' });
+
+      // Test must NOT consume the single-use pairing code!
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // connectBtn
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // testBtn
+      await app.dispatchKeyAction({ type: 'submit' });
+      assert.equal(spy.calls.serverConnect.length, 0);
+      assert.equal(spy.calls.serverInfo, 1);
+
+      // Connect redeems the pairing code and writes 0o600 token file in 0o700 tokens/
+      await app.dispatchKeyAction({ type: 'cursor_left' }); // connectBtn
+      await app.dispatchKeyAction({ type: 'submit' });
+      await flushMicrotasks();
+
+      assert.deepEqual(spy.calls.serverConnect, [{ code: 'PAIR-888' }]);
+      assert.equal(app.getState().view, 'sessions');
+
+      const tokenFile = path.join(tmpDir, 'tokens', 'tunnel.token');
+      assert.equal(fs.statSync(path.join(tmpDir, 'tokens')).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o600);
+      assert.equal(fs.readFileSync(tokenFile, 'utf8').trim(), 'paired-secret-token-xyz');
+
+      const profilesRaw = fs.readFileSync(profilesPath, 'utf8');
+      assert.equal(profilesRaw.includes('paired-secret-token-xyz'), false);
+      assert.equal(profilesRaw.includes('PAIR-888'), false);
+      assert.deepEqual(loadProfiles({ path: profilesPath }).profiles.tunnel?.tokenRef, {
+        kind: 'bearer',
+        file: tokenFile,
+      });
+
+      await app.stop();
+      await app.done;
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('wires switch_server and renders connect/sessions/chat/permission/form through PixelCanvas + MemoryDisplayBackend', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencard-gui-frames-'));
+    try {
+      const profilesPath = path.join(tmpDir, 'profiles.json');
+      saveProfiles(createDefaultProfilesConfig(), { path: profilesPath });
+
+      const { client, syncs } = createMockClient({
+        sessions: [makeSession('sess-1', 'Pixel Session')],
+      });
+      const mem = createMemoryBackend();
+      const canvas = new PixelCanvas(320, 170);
+      const stdin = new FakeStdin(true);
+
+      const app = createOpenCardApp({
+        client,
+        profileName: 'local',
+        profileTarget: 'http://127.0.0.1:4096',
+        profilesConfig: loadProfiles({ path: profilesPath }),
+        profilesPath,
+        dir: tmpDir,
+        stdin,
+        stdout: new FakeStdout(40, 13),
+        displayBackend: mem,
+        canvas,
+        attachProcessSignals: false,
+      });
+
+      await app.start();
+      assert.equal(app.getState().view, 'sessions');
+      const sessionsPixels = new Uint32Array(mem.lastPixels!);
+
+      // Open chat view via MemoryDisplayBackend event polling
+      mem.pushEvents({ type: 'submit' });
+      await app.pollDisplayEvents();
+      assert.equal(app.getState().view, 'chat');
+      assert.equal(syncs.length, 1);
+      assert.equal(syncs[0]?.started, true);
+
+      syncs[0]!.emitState({
+        connectionPhase: 'connected',
+        status: { type: 'busy' },
+        messages: [
+          { id: 'u1', type: 'user', text: 'Render pixels', time: { created: 1 } },
+          {
+            id: 'a1',
+            type: 'assistant',
+            agent: 'build',
+            model: { providerID: 'anthropic', id: 'claude-sonnet-4' },
+            content: [{ type: 'text', text: 'Streaming pixel reply' }],
+            time: { created: 2 },
+          },
+        ],
+      });
+      const chatPixels = new Uint32Array(mem.lastPixels!);
+      assert.notDeepEqual(chatPixels, sessionsPixels);
+
+      // Permission overlay frame
+      syncs[0]!.emitState({
+        pendingPermissions: [
+          {
+            id: 'perm-gui',
+            sessionID: 'sess-1',
+            action: 'bash',
+            resources: ['echo hi'],
+            message: 'Allow bash?',
+          },
+        ],
+      });
+      assert.equal(app.getState().permission?.request.id, 'perm-gui');
+      const permPixels = new Uint32Array(mem.lastPixels!);
+      assert.notDeepEqual(permPixels, chatPixels);
+
+      // Dismiss permission, show Form overlay frame
+      await app.dispatchKeyAction({ type: 'approve' });
+      syncs[0]!.emitState({
+        pendingPermissions: [],
+        pendingForms: [
+          {
+            id: 'form-gui',
+            sessionID: 'sess-1',
+            title: 'Deploy target',
+            fields: [{ key: 'env', type: 'string', title: 'Environment' }],
+          },
+        ],
+      });
+      assert.equal(app.getState().form?.form.id, 'form-gui');
+      const formPixels = new Uint32Array(mem.lastPixels!);
+      assert.notDeepEqual(formPixels, chatPixels);
+
+      // switch_server via Alt+g from chat/modal stops active SessionSync and returns to connect
+      stdin.pushBytes('\x1bg');
+      await flushMicrotasks();
+      assert.equal(app.getState().view, 'connect');
+      assert.equal(syncs[0]?.stopped, true);
+      assert.equal(app.getState().permission, null);
+      assert.equal(app.getState().form, null);
+      const connectPixels = new Uint32Array(mem.lastPixels!);
+      assert.notDeepEqual(connectPixels, formPixels);
+      assert.ok(mem.lastPpm !== null);
+      assert.equal(mem.lastPpm.length > 0, true);
+
+      // Also verify 'back' from sessions returns to connect cleanly
+      const app2 = createOpenCardApp({
+        client,
+        profileName: 'local',
+        profilesConfig: loadProfiles({ path: profilesPath }),
+        profilesPath,
+        dir: tmpDir,
+        stdin: new FakeStdin(true),
+        stdout: new FakeStdout(40, 13),
+        displayBackend: createMemoryBackend(),
+        attachProcessSignals: false,
+      });
+      await app2.start();
+      assert.equal(app2.getState().view, 'sessions');
+      await app2.dispatchKeyAction({ type: 'back' });
+      assert.equal(app2.getState().view, 'connect');
+      await app2.stop();
+      await app2.done;
+
+      await app.stop();
+      await app.done;
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

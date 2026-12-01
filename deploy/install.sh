@@ -14,7 +14,7 @@ SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
 ZRAM_CONF="${ZRAM_CONF:-/etc/systemd/zram-generator.conf}"
 SYSCTL_ZRAM_CONF="${SYSCTL_ZRAM_CONF:-/etc/sysctl.d/99-opencard-zram.conf}"
 
-PROFILE_NAME="local"
+PROFILE_NAME=""
 PROFILE_EXPLICIT=0
 BINARY_PATH=""
 WITH_ZRAM=0
@@ -43,7 +43,8 @@ Usage: deploy/install.sh [OPTIONS]
 Idempotent installer for OpenCard on Debian / RPi OS (aarch64, CardputerZero).
 
 Options:
-  --profile <name>       Default profile for opencard.service (default: local)
+  --profile <name>       Optional auto-connect profile for opencard.service
+                         (default: unset so first boot opens login/profile GUI)
   --binary <path>        Path to compiled opencard binary
   --zram                 Configure zram swap (recommended if RAM is 512 MB)
   --with-local-server    Guarded M3 local mode: configures zram + local
@@ -168,6 +169,14 @@ install_binary() {
 install_config() {
   install -d -m 0700 "${CONFIG_DIR}"
 
+  local tokens_dir="${CONFIG_DIR}/tokens"
+  install -d -m 0700 "${tokens_dir}"
+  local token_file
+  for token_file in "${tokens_dir}/"*.token; do
+    [[ -e "$token_file" ]] && chmod 0600 "$token_file"
+  done
+  log "Ensured ${tokens_dir} (mode 0700)"
+
   local profiles_dest="${CONFIG_DIR}/profiles.json"
   local example_src="${REPO_ROOT}/profiles.example.json"
 
@@ -182,20 +191,30 @@ install_config() {
 
   local env_dest="${CONFIG_DIR}/opencard.env"
   if [[ ! -f "$env_dest" ]]; then
-    local tmp_env
+    local tmp_env profile_line profile_msg
     tmp_env="$(mktemp)"
+    if [[ "$PROFILE_EXPLICIT" -eq 1 ]]; then
+      profile_line="OPENCARD_PROFILE=${PROFILE_NAME}"
+      profile_msg="profile=${PROFILE_NAME}"
+    else
+      profile_line="# OPENCARD_PROFILE=local"
+      profile_msg="profile=prompt-on-boot"
+    fi
     cat >"$tmp_env" <<EOF
 # OpenCard systemd environment overrides (keep mode 0600; never commit secrets)
-OPENCARD_PROFILE=${PROFILE_NAME}
+# Leave OPENCARD_PROFILE unset to open the GUI login/profile screen on boot:
+${profile_line}
 OPENCARD_PROFILES=${profiles_dest}
+OPENCARD_DISPLAY=auto
+# OPENCARD_FBDEV=/dev/fb0
 TERM=linux
-# Set token/password references here when profiles.json references them:
+# Set token/password references here when profiles.json references env vars:
 # OPENCODE_TOKEN=
 # OPENCODE_PASSWORD=
 EOF
     install -m 0600 "$tmp_env" "$env_dest"
     rm -f "$tmp_env"
-    log "Created ${env_dest} (mode 0600, profile=${PROFILE_NAME})"
+    log "Created ${env_dest} (mode 0600, ${profile_msg})"
   else
     chmod 0600 "$env_dest"
     if [[ "$PROFILE_EXPLICIT" -eq 1 ]]; then
@@ -390,7 +409,7 @@ main() {
     setup_local_server
   fi
 
-  log "Done. Config: ${CONFIG_DIR}/profiles.json | Env: ${CONFIG_DIR}/opencard.env | Service: ${SYSTEMD_DIR}/opencard.service"
+  log "Done. Config: ${CONFIG_DIR}/profiles.json | Tokens: ${CONFIG_DIR}/tokens | Env: ${CONFIG_DIR}/opencard.env | Service: ${SYSTEMD_DIR}/opencard.service"
 }
 
 main "$@"

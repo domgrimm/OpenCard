@@ -1,5 +1,8 @@
 node_modules/
 profiles.json
+tokens/
+*.token
+opencard.env
 dist/
 opencard
 *.log

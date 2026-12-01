@@ -74,10 +74,27 @@ export interface ResolvedProfileAuth {
   missingRef?: AuthRef;
 }
 
+export interface WriteProfileTokenFileOptions {
+  profilesPath?: string;
+  tokenPath?: string;
+  env?: EnvMap;
+  cwd?: string;
+  homeDir?: string;
+}
+
+export interface ProfileTokenSummary {
+  configured: boolean;
+  kind: AuthKind;
+  label: string;
+}
+
 export const DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:4096";
 export const PROFILES_FILE_NAME = "profiles.json";
 export const PROFILES_ENV_VAR = "OPENCARD_PROFILES";
 export const PROFILES_FILE_MODE = 0o600;
+export const TOKENS_DIR_NAME = "tokens";
+export const TOKEN_DIR_MODE = 0o700;
+export const TOKEN_FILE_MODE = 0o600;
 
 export const DEFAULT_LOCAL_PROFILE: Profile = {
   kind: "local",
@@ -149,12 +166,59 @@ export function resolveProfilesPath(
   customPath?: string,
   env: EnvMap = process.env,
   cwd: string = process.cwd(),
+  homeDir: string = os.homedir(),
 ): string {
   const candidate = customPath?.trim() || env[PROFILES_ENV_VAR]?.trim();
   if (!candidate) {
     return path.resolve(cwd, PROFILES_FILE_NAME);
   }
-  return path.resolve(cwd, expandHome(candidate));
+  return path.resolve(cwd, expandHome(candidate, homeDir));
+}
+
+function sanitizeTokenFileName(profileName: string): string {
+  const trimmed = profileName.trim();
+  if (!trimmed) {
+    throw new Error("Profile name must be a non-empty string");
+  }
+  const sanitized = trimmed
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/^[.-]+|[.-]+$/g, "");
+  return sanitized || "profile";
+}
+
+function formatTokenFileLabel(filePath: string, homeDir: string): string {
+  if (filePath.startsWith("~/") || filePath.startsWith("~\\")) {
+    return filePath;
+  }
+  const normalizedHome = homeDir.replace(/[\\/]+$/, "");
+  if (!normalizedHome) {
+    return filePath;
+  }
+  if (filePath === normalizedHome) {
+    return "~";
+  }
+  if (
+    filePath.startsWith(`${normalizedHome}/`) ||
+    filePath.startsWith(`${normalizedHome}\\`)
+  ) {
+    return `~/${filePath.slice(normalizedHome.length + 1)}`;
+  }
+  return filePath;
+}
+
+/**
+ * Resolves `<dirname(profilesPath)>/tokens/<safe-name>.token` for a profile's token file.
+ */
+export function defaultTokenFilePath(
+  profileName: string,
+  profilesPath?: string,
+  env: EnvMap = process.env,
+  cwd: string = process.cwd(),
+  homeDir: string = os.homedir(),
+): string {
+  const resolvedProfiles = resolveProfilesPath(profilesPath, env, cwd, homeDir);
+  const safeName = sanitizeTokenFileName(profileName);
+  return path.join(path.dirname(resolvedProfiles), TOKENS_DIR_NAME, `${safeName}.token`);
 }
 
 function normalizeOptions(
@@ -420,6 +484,41 @@ export function loadProfiles(options?: LoadProfilesOptions | string): ProfilesCo
   return validateProfilesConfig(parsed);
 }
 
+function writeFileAtomic(
+  targetPath: string,
+  payload: string,
+  fileMode: number,
+  dirMode: number,
+  ensureDirMode: boolean = false,
+): string {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true, mode: dirMode });
+  if (ensureDirMode) {
+    fs.chmodSync(dir, dirMode);
+  }
+
+  // Write to a sibling temp file with 0o600 before renaming so secrets/refs never expose a 0o644 window.
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(targetPath)}.tmp-${process.pid}-${Date.now()}`,
+  );
+
+  try {
+    fs.writeFileSync(tmpPath, payload, { encoding: "utf8", mode: fileMode });
+    fs.chmodSync(tmpPath, fileMode);
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup failure when rethrowing primary write error.
+    }
+    throw err;
+  }
+
+  return targetPath;
+}
+
 /**
  * Sanitizes, validates, and atomically writes profiles.json with mode 0o600.
  */
@@ -432,31 +531,105 @@ export function saveProfiles(
 
   const sanitized = sanitizeProfilesConfig(config);
   const validated = validateProfilesConfig(sanitized);
-
-  const dir = path.dirname(targetPath);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-
   const payload = `${JSON.stringify(validated, null, 2)}\n`;
-  // Write to a sibling temp file with 0o600 before renaming so secrets/refs never expose a 0o644 window.
-  const tmpPath = path.join(
-    dir,
-    `.${path.basename(targetPath)}.tmp-${process.pid}-${Date.now()}`,
-  );
 
-  try {
-    fs.writeFileSync(tmpPath, payload, { encoding: "utf8", mode: PROFILES_FILE_MODE });
-    fs.chmodSync(tmpPath, PROFILES_FILE_MODE);
-    fs.renameSync(tmpPath, targetPath);
-  } catch (err) {
-    try {
-      fs.rmSync(tmpPath, { force: true });
-    } catch {
-      // Ignore cleanup failure when rethrowing primary write error.
-    }
-    throw err;
+  return writeFileAtomic(targetPath, payload, PROFILES_FILE_MODE, TOKEN_DIR_MODE);
+}
+
+/**
+ * Validates a non-empty secret, ensures the tokens directory (0o700), and atomically writes a 0o600 token file.
+ */
+export function writeProfileTokenFile(
+  profileName: string,
+  secret: string,
+  options?: WriteProfileTokenFileOptions,
+): string {
+  if (typeof secret !== "string") {
+    throw new Error("Token secret must be a string");
+  }
+  const normalized = secret.replace(/[\r\n]+$/, "");
+  if (normalized.trim().length === 0) {
+    throw new Error("Token secret must not be empty");
+  }
+  if (/[\r\n\0]/.test(normalized)) {
+    throw new Error("Token secret must not contain newline or NUL characters");
   }
 
-  return targetPath;
+  const env = options?.env ?? process.env;
+  const cwd = options?.cwd ?? process.cwd();
+  const homeDir = options?.homeDir ?? os.homedir();
+  const targetPath = options?.tokenPath?.trim()
+    ? path.resolve(cwd, expandHome(options.tokenPath.trim(), homeDir))
+    : defaultTokenFilePath(profileName, options?.profilesPath, env, cwd, homeDir);
+
+  return writeFileAtomic(
+    targetPath,
+    `${normalized}\n`,
+    TOKEN_FILE_MODE,
+    TOKEN_DIR_MODE,
+    true,
+  );
+}
+
+/**
+ * Returns a new validated ProfilesConfig with the named profile inserted or updated.
+ */
+export function upsertProfile(
+  config: ProfilesConfig,
+  name: string,
+  profile: Profile,
+  setAsDefault: boolean = false,
+): ProfilesConfig {
+  const trimmed = name.trim();
+  if (!trimmed) {
+    throw new Error("Profile name must be a non-empty string");
+  }
+
+  const nextProfiles: Record<string, Profile> = {};
+  for (const [existingName, existingProfile] of Object.entries(config.profiles)) {
+    nextProfiles[existingName] = cloneProfile(existingProfile);
+  }
+  nextProfiles[trimmed] = validateProfile(profile, trimmed);
+
+  const nextDefault = setAsDefault ? trimmed : config.defaultProfile;
+  return validateProfilesConfig({
+    ...(nextDefault !== undefined ? { defaultProfile: nextDefault } : {}),
+    profiles: nextProfiles,
+  });
+}
+
+/**
+ * Returns a new validated ProfilesConfig with the named profile removed.
+ */
+export function deleteProfile(config: ProfilesConfig, name: string): ProfilesConfig {
+  const trimmed = name.trim();
+  if (!trimmed || !(trimmed in config.profiles)) {
+    throw new Error(
+      `Unknown profile "${trimmed || name}". Available profiles: ${Object.keys(config.profiles).join(", ")}`,
+    );
+  }
+
+  const nextProfiles: Record<string, Profile> = {};
+  for (const [existingName, existingProfile] of Object.entries(config.profiles)) {
+    if (existingName !== trimmed) {
+      nextProfiles[existingName] = cloneProfile(existingProfile);
+    }
+  }
+
+  const remainingNames = Object.keys(nextProfiles);
+  if (remainingNames.length === 0) {
+    throw new Error("Cannot delete the last remaining profile");
+  }
+
+  let nextDefault = config.defaultProfile;
+  if (nextDefault === trimmed) {
+    nextDefault = "local" in nextProfiles ? "local" : remainingNames[0];
+  }
+
+  return validateProfilesConfig({
+    ...(nextDefault !== undefined ? { defaultProfile: nextDefault } : {}),
+    profiles: nextProfiles,
+  });
 }
 
 /**
@@ -609,4 +782,81 @@ export function resolveProfileHeaders(
   homeDir: string = os.homedir(),
 ): Record<string, string> {
   return resolveProfileAuth(profile, env, homeDir).headers;
+}
+
+/**
+ * Summarizes a profile's auth configuration and availability without ever returning the raw secret.
+ */
+export function getProfileTokenSummary(
+  profile: Profile,
+  env: EnvMap = process.env,
+  homeDir: string = os.homedir(),
+): ProfileTokenSummary {
+  const ref = profile.tokenRef;
+  if (!ref || ref.kind === "none") {
+    return { configured: false, kind: "none", label: "none" };
+  }
+
+  if (ref.env) {
+    const envVal = env[ref.env];
+    if (typeof envVal === "string" && envVal.length > 0) {
+      return {
+        configured: true,
+        kind: ref.kind,
+        label: `env:${ref.env} (set)`,
+      };
+    }
+  }
+
+  if (ref.file) {
+    const displayPath = formatTokenFileLabel(ref.file, homeDir);
+    let hasSecret = false;
+    let readError = false;
+    try {
+      const secret = resolveToken({ kind: ref.kind, file: ref.file }, env, homeDir);
+      hasSecret = Boolean(secret && secret.length > 0);
+    } catch {
+      readError = true;
+    }
+    if (hasSecret) {
+      return {
+        configured: true,
+        kind: ref.kind,
+        label: `file:${displayPath} (saved)`,
+      };
+    }
+    if (readError) {
+      return {
+        configured: false,
+        kind: ref.kind,
+        label: `file:${displayPath} (unreadable)`,
+      };
+    }
+    if (!ref.env) {
+      return {
+        configured: false,
+        kind: ref.kind,
+        label: `file:${displayPath} (missing)`,
+      };
+    }
+    return {
+      configured: false,
+      kind: ref.kind,
+      label: `env:${ref.env} / file:${displayPath} (missing)`,
+    };
+  }
+
+  if (ref.env) {
+    return {
+      configured: false,
+      kind: ref.kind,
+      label: `env:${ref.env} (missing)`,
+    };
+  }
+
+  return {
+    configured: false,
+    kind: ref.kind,
+    label: `${ref.kind} (unconfigured)`,
+  };
 }
