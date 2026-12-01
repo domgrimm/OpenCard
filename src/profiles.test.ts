@@ -12,6 +12,7 @@ import {
   createDefaultProfilesConfig,
   defaultTokenFilePath,
   deleteProfile,
+  getAutoOpenProfile,
   getProfileTokenSummary,
   listProfiles,
   loadProfiles,
@@ -21,12 +22,46 @@ import {
   resolveProfilesPath,
   saveProfiles,
   selectProfile,
+  setOpenOnBoot,
   upsertProfile,
   validateProfilesConfig,
   writeProfileTokenFile,
 } from "./profiles.ts";
 
 describe("profiles", () => {
+  it("keeps the secret-free openOnBoot flag and lastUsedAt valid across edits", () => {
+    const example = loadProfiles(path.resolve(process.cwd(), "profiles.example.json"));
+    assert.equal(example.openOnBoot, "tailscale");
+    assert.equal(listProfiles(example).find((p) => p.name === "tailscale")?.openOnBoot, true);
+    assert.equal(example.profiles.tailscale?.lastUsedAt, "2026-01-01T12:00:00.000Z");
+
+    assert.throws(
+      () => validateProfilesConfig({ openOnBoot: "ghost", profiles: example.profiles }),
+      /openOnBoot "ghost" does not match/,
+    );
+    assert.throws(
+      () =>
+        validateProfilesConfig({
+          profiles: { a: { kind: "local", baseUrl: "http://x", lastUsedAt: "soon" } },
+        }),
+      /lastUsedAt must be an ISO date/,
+    );
+
+    const upserted = upsertProfile(example, "extra", { kind: "local", baseUrl: "http://127.0.0.1:1" });
+    assert.equal(upserted.openOnBoot, "tailscale");
+    assert.equal(deleteProfile(example, "tailscale").openOnBoot, undefined);
+    assert.equal(setOpenOnBoot(example, "local").openOnBoot, "local");
+    assert.equal("openOnBoot" in setOpenOnBoot(example, undefined), false);
+
+    // Auto-open only when the flagged profile's credential resolves.
+    assert.equal(getAutoOpenProfile(example, {}), undefined);
+    assert.equal(
+      getAutoOpenProfile(example, { OPENCODE_TAILSCALE_TOKEN: "t" })?.name,
+      "tailscale",
+    );
+    assert.equal(getAutoOpenProfile(setOpenOnBoot(example, undefined), {}), undefined);
+  });
+
   it("loads profiles.example.json cleanly with all 5 connection modes", () => {
     const examplePath = path.resolve(process.cwd(), "profiles.example.json");
     const config = loadProfiles(examplePath);

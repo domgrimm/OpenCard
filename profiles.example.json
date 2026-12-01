@@ -1,5 +1,6 @@
 {
   "defaultProfile": "local",
+  "openOnBoot": "tailscale",
   "profiles": {
     "local": {
       "kind": "local",
@@ -34,7 +35,8 @@
       "tokenRef": {
         "kind": "bearer",
         "env": "OPENCODE_TAILSCALE_TOKEN"
-      }
+      },
+      "lastUsedAt": "2026-01-01T12:00:00.000Z"
     },
     "reverse-proxy": {
       "kind": "reverse-proxy",

@@ -872,6 +872,7 @@ function createRawClientSpy(options?: {
   models?: ModelInfo[];
   agents?: AgentInfo[];
   pairToken?: string;
+  pairError?: Error;
 }) {
   const captured: Array<{ baseUrl?: string; headers?: Record<string, string> }> = [];
   const calls = {
@@ -912,7 +913,10 @@ function createRawClientSpy(options?: {
             paths: { tmp: '/tmp' },
           };
         },
-        pair: async () => ({ code: '654321', expires_in: 300 }),
+        pair: async () => {
+          if (options?.pairError) throw options.pairError;
+          return { code: '654321', expires_in: 300 };
+        },
         connect: async (input: { code: string }) => {
           calls.serverConnect.push(input);
           return { token: options?.pairToken ?? 'redeemed-tok-999' };
@@ -1095,79 +1099,75 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
     }
   });
 
-  it('handles in-app password/bearer login into 0o600 token file, keeps empty secret ref, and deletes profile', async () => {
+  function makeConnectApp(
+    tmpDir: string,
+    profilesPath: string,
+    makeClient: ReturnType<typeof createRawClientSpy>['makeClient'],
+    extra?: Partial<Parameters<typeof createOpenCardApp>[0]>,
+  ) {
+    return createOpenCardApp({
+      profilesConfig: loadProfiles({ path: profilesPath }),
+      profilesPath,
+      env: {},
+      cwd: tmpDir,
+      homeDir: tmpDir,
+      dir: tmpDir,
+      stdin: new FakeStdin(true),
+      stdout: new FakeStdout(40, 13),
+      displayBackend: createMemoryBackend(),
+      canvas: new PixelCanvas(320, 170),
+      makeClient,
+      attachProcessSignals: false,
+      ...extra,
+    });
+  }
+
+  it('adds a server through the 3-step wizard into a 0o600 token file, reconnects from the list, edits and deletes', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencard-gui-login-'));
     try {
       const profilesPath = path.join(tmpDir, 'profiles.json');
-      const cfg = createDefaultProfilesConfig();
-      saveProfiles(cfg, { path: profilesPath });
-
-      const mem = createMemoryBackend();
-      const canvas = new PixelCanvas(320, 170);
-      const stdin = new FakeStdin(true);
+      saveProfiles(createDefaultProfilesConfig(), { path: profilesPath });
       const spy = createRawClientSpy();
-
-      const app = createOpenCardApp({
-        initialView: 'connect',
-        profilesConfig: loadProfiles({ path: profilesPath }),
-        profilesPath,
-        env: {},
-        cwd: tmpDir,
-        homeDir: tmpDir,
-        dir: tmpDir,
-        stdin,
-        stdout: new FakeStdout(40, 13),
-        displayBackend: mem,
-        canvas,
-        makeClient: spy.makeClient,
-        attachProcessSignals: false,
-      });
+      const app = makeConnectApp(tmpDir, profilesPath, spy.makeClient);
 
       await app.start();
-      assert.equal(app.getState().view, 'connect');
-      assert.equal(app.getState().activeView, 'connect');
+      assert.equal(app.getState().view, 'servers');
       assert.equal(app.getCanvas()?.width, 320);
       assert.equal(app.getCanvas()?.height, 170);
 
-      // Move from connectBtn -> testBtn -> deleteBtn -> profileSelect and cycle right to '+ New'
-      assert.equal(app.getState().connect.focus, 'connectBtn');
-      await app.dispatchKeyAction({ type: 'nav_down' }); // testBtn
-      await app.dispatchKeyAction({ type: 'nav_down' }); // deleteBtn
-      await app.dispatchKeyAction({ type: 'nav_down' }); // profileSelect
-      assert.equal(app.getState().connect.focus, 'profileSelect');
-      await app.dispatchKeyAction({ type: 'cursor_right' });
-      assert.equal(app.getState().connect.isNewProfile, true);
-
-      // Enter profileName = 'workstation'
-      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 });
-      assert.equal(app.getState().connect.focus, 'profileName');
-      await app.dispatchKeyAction({ type: 'input', text: 'workstation' });
-
-      // Skip kind (ssh-tunnel), edit baseUrl
-      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // kind
-      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // baseUrl
-      await app.dispatchKeyAction({ type: 'clear_line' });
+      // + add -> step 1, choose "URL on LAN or Tailscale"
+      await app.dispatchKeyAction({ type: 'add_item' });
+      assert.equal(app.getState().view, 'connect');
+      assert.equal(app.getState().connect.step, 1);
+      await app.dispatchKeyAction({ type: 'nav_down' });
+      assert.equal(app.getState().connect.method, 'url');
+      await app.dispatchKeyAction({ type: 'submit' });
+      assert.equal(app.getState().connect.step, 2);
+      assert.equal(app.getState().connect.focus, 'baseUrl');
       await app.dispatchKeyAction({ type: 'input', text: 'https://oc.work.test' });
-
-      // authMethod is 'bearer' by default on + New; move to secret and enter token
       await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // authMethod
+      await app.dispatchKeyAction({ type: 'cursor_right' }); // basic -> bearer
       assert.equal(app.getState().connect.authMethod, 'bearer');
       await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // secret
       await app.dispatchKeyAction({ type: 'input', text: 'bearer-secret-42' });
 
-      // Focus Test button first -> tests without saving files
-      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // connectBtn
-      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // testBtn
-      assert.equal(app.getState().connect.focus, 'testBtn');
+      // ⏎ tests (info + sessions) without writing anything
       await app.dispatchKeyAction({ type: 'submit' });
       assert.equal(spy.calls.serverInfo, 1);
-      assert.equal(app.getState().view, 'connect');
-      assert.match(app.getState().connect.statusMessage ?? '', /Connected v2\.4\.3/);
-      assert.equal(fs.existsSync(path.join(tmpDir, 'tokens', 'workstation.token')), false);
+      assert.equal(spy.calls.sessionList, 1);
+      const step3 = app.getState().connect;
+      assert.equal(step3.step, 3);
+      assert.equal(step3.check?.serverVersion, 'v2.4.3');
+      assert.equal(step3.check?.credential, 'entered');
+      assert.equal(step3.check?.sessionsFound, 1);
+      assert.equal(step3.profileName, 'oc');
+      assert.equal(fs.existsSync(path.join(tmpDir, 'tokens')), false);
 
-      // Focus Connect & Save -> writes 0o600 token file in 0o700 tokens/, secret-free profiles.json, transitions to sessions
-      await app.dispatchKeyAction({ type: 'cursor_left' }); // connectBtn
-      assert.equal(app.getState().connect.focus, 'connectBtn');
+      // Name it, tick "open on boot", ⏎ save & open
+      await app.dispatchKeyAction({ type: 'clear_line' });
+      await app.dispatchKeyAction({ type: 'input', text: 'workstation' });
+      await app.dispatchKeyAction({ type: 'input', text: ' ' });
+      assert.equal(app.getState().connect.openOnBoot, true);
       await app.dispatchKeyAction({ type: 'submit' });
       await flushMicrotasks();
 
@@ -1180,54 +1180,52 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
       assert.equal(fs.statSync(tokensDir).mode & 0o777, 0o700);
       assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o600);
       assert.equal(fs.readFileSync(tokenFile, 'utf8').trim(), 'bearer-secret-42');
-
       const savedProfilesRaw = fs.readFileSync(profilesPath, 'utf8');
       assert.equal(savedProfilesRaw.includes('bearer-secret-42'), false);
       assert.equal(fs.statSync(profilesPath).mode & 0o777, 0o600);
-
       const reloaded = loadProfiles({ path: profilesPath });
-      assert.deepEqual(reloaded.profiles.workstation?.tokenRef, {
-        kind: 'bearer',
-        file: tokenFile,
-      });
+      assert.deepEqual(reloaded.profiles.workstation?.tokenRef, { kind: 'bearer', file: tokenFile });
+      assert.equal(reloaded.profiles.workstation?.kind, 'tailscale');
+      assert.equal(reloaded.openOnBoot, 'workstation');
+      assert.ok(reloaded.profiles.workstation?.lastUsedAt);
 
-      // Return to connect via switch_server, leave secret empty, reconnect -> keeps existing tokenRef
+      // switch_server -> servers list with workstation selected; ⏎ reconnects using the saved file
       await app.dispatchKeyAction({ type: 'switch_server' });
-      assert.equal(app.getState().view, 'connect');
-      assert.equal(app.getState().connect.profileName, 'workstation');
-      assert.equal(app.getState().connect.secret, '');
-      await app.dispatchKeyAction({ type: 'submit' }); // connectBtn is focused
+      assert.equal(app.getState().view, 'servers');
+      const list = app.getState().connect;
+      assert.equal(list.profiles[list.selectedProfileIndex]?.name, 'workstation');
+      await app.dispatchKeyAction({ type: 'submit' });
       await flushMicrotasks();
       assert.equal(app.getState().view, 'sessions');
       assert.equal(
         spy.captured[spy.captured.length - 1]?.headers?.authorization,
         'Bearer bearer-secret-42',
       );
-      assert.deepEqual(loadProfiles({ path: profilesPath }).profiles.workstation?.tokenRef, {
-        kind: 'bearer',
-        file: tokenFile,
-      });
 
-      // Return to connect and delete 'workstation' profile
+      // d asks first; y deletes the profile, its token file and the boot flag
       await app.dispatchKeyAction({ type: 'switch_server' });
-      await app.dispatchKeyAction({ type: 'cursor_left' }); // deleteBtn
-      assert.equal(app.getState().connect.focus, 'deleteBtn');
-      await app.dispatchKeyAction({ type: 'submit' });
-      assert.equal(app.getState().view, 'connect');
-      assert.equal(loadProfiles({ path: profilesPath }).profiles.workstation, undefined);
+      await app.dispatchKeyAction({ type: 'delete_item' });
+      assert.equal(app.getState().connect.confirmDelete, true);
+      await app.dispatchKeyAction({ type: 'input', text: 'y' });
+      assert.equal(app.getState().view, 'servers');
+      const afterDelete = loadProfiles({ path: profilesPath });
+      assert.equal(afterDelete.profiles.workstation, undefined);
+      assert.equal(afterDelete.openOnBoot, undefined);
+      assert.equal(fs.existsSync(tokenFile), false);
 
-      // Select local (basic auth), enter password, verify 0o600 token file with username 'opencode'
-      await app.dispatchKeyAction({ type: 'nav_down' }); // testBtn
-      await app.dispatchKeyAction({ type: 'nav_down' }); // deleteBtn
-      await app.dispatchKeyAction({ type: 'nav_down' }); // profileSelect
-      await app.dispatchKeyAction({ type: 'nav_down' }); // profileName
-      await app.dispatchKeyAction({ type: 'nav_down' }); // kind
-      await app.dispatchKeyAction({ type: 'nav_down' }); // baseUrl
-      await app.dispatchKeyAction({ type: 'nav_down' }); // authMethod
+      // e on local opens step 2 prefilled (port + basic); enter password, test, save
+      assert.equal(app.getState().connect.profiles[app.getState().connect.selectedProfileIndex]?.name, 'local');
+      await app.dispatchKeyAction({ type: 'edit_item' });
+      assert.equal(app.getState().connect.step, 2);
+      assert.equal(app.getState().connect.method, 'local');
+      assert.equal(app.getState().connect.port, '4096');
       assert.equal(app.getState().connect.authMethod, 'basic');
-      await app.dispatchKeyAction({ type: 'nav_down' }); // secret
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // authMethod
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // secret
       await app.dispatchKeyAction({ type: 'input', text: 'local-pass-123' });
-      await app.dispatchKeyAction({ type: 'nav_down' }); // connectBtn
+      await app.dispatchKeyAction({ type: 'submit' });
+      assert.equal(app.getState().connect.step, 3);
+      assert.equal(app.getState().connect.profileName, 'local');
       await app.dispatchKeyAction({ type: 'submit' });
       await flushMicrotasks();
 
@@ -1252,36 +1250,91 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
     }
   });
 
-  it('stays in connect view with errorMessage set when in-app connect fails', async () => {
+  it('stays on the servers list with an error when connecting fails, and asks for a missing credential', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencard-gui-err-'));
     try {
       const profilesPath = path.join(tmpDir, 'profiles.json');
       saveProfiles(createDefaultProfilesConfig(), { path: profilesPath });
+      const spy = createRawClientSpy({ serverInfoError: new Error('401 Unauthorized') });
 
-      const mem = createMemoryBackend();
-      const spy = createRawClientSpy({
-        serverInfoError: new Error('401 Unauthorized'),
+      const app = makeConnectApp(tmpDir, profilesPath, spy.makeClient, {
+        env: { OPENCODE_PASSWORD: 'pw' },
       });
+      await app.start();
+      await app.dispatchKeyAction({ type: 'submit' });
+      await flushMicrotasks();
+      assert.equal(app.getState().view, 'servers');
+      assert.match(app.getState().connect.errorMessage ?? '', /local: 401 Unauthorized/);
+      assert.equal(app.getState().connect.busy, false);
+      await app.stop();
+      await app.done;
 
-      const app = createOpenCardApp({
-        initialView: 'connect',
-        profilesConfig: loadProfiles({ path: profilesPath }),
-        profilesPath,
-        env: {},
-        cwd: tmpDir,
-        homeDir: tmpDir,
-        stdin: new FakeStdin(true),
-        stdout: new FakeStdout(40, 13),
-        displayBackend: mem,
-        makeClient: spy.makeClient,
-        attachProcessSignals: false,
-      });
+      // No password in env or file -> straight to the wizard's step 2 for that server
+      const app2 = makeConnectApp(tmpDir, profilesPath, spy.makeClient);
+      await app2.start();
+      await app2.dispatchKeyAction({ type: 'submit' });
+      assert.equal(app2.getState().view, 'connect');
+      assert.equal(app2.getState().connect.step, 2);
+      assert.match(app2.getState().connect.errorMessage ?? '', /No saved credential/);
+      // Esc walks back: step 2 -> step 1 -> servers list
+      await app2.dispatchKeyAction({ type: 'back' });
+      assert.equal(app2.getState().connect.step, 1);
+      await app2.dispatchKeyAction({ type: 'back' });
+      assert.equal(app2.getState().view, 'servers');
+      await app2.stop();
+      await app2.done;
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('pairs from a pasted /auth/connect/ link: redeems once, writes the token only on save', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencard-gui-pair-'));
+    try {
+      const profilesPath = path.join(tmpDir, 'profiles.json');
+      saveProfiles(createDefaultProfilesConfig(), { path: profilesPath });
+      const spy = createRawClientSpy({ pairToken: 'paired-secret-token-xyz' });
+      const app = makeConnectApp(tmpDir, profilesPath, spy.makeClient);
 
       await app.start();
-      await app.dispatchKeyAction({ type: 'submit' }); // connectBtn
+      await app.dispatchKeyAction({ type: 'add_item' });
+      assert.equal(app.getState().connect.method, 'pair');
+      await app.dispatchKeyAction({ type: 'submit' });
+      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // code field
+      await app.dispatchKeyAction({
+        type: 'input',
+        text: 'https://tunnel.example.test/auth/connect/PAIR 888x',
+      });
+      assert.equal(app.getState().connect.baseUrl, 'https://tunnel.example.test');
+      assert.equal(app.getState().connect.secret, 'PAIR888x');
+
+      await app.dispatchKeyAction({ type: 'submit' });
+      assert.deepEqual(spy.calls.serverConnect, [{ code: 'PAIR888x' }]);
+      assert.equal(app.getState().connect.step, 3);
+      assert.equal(app.getState().connect.check?.credential, 'paired');
+      assert.equal(fs.existsSync(path.join(tmpDir, 'tokens')), false);
+
+      // Esc back and ⏎ again must not re-redeem the single-use code
+      await app.dispatchKeyAction({ type: 'back' });
+      assert.equal(app.getState().connect.step, 2);
+      await app.dispatchKeyAction({ type: 'submit' });
+      assert.equal(spy.calls.serverConnect.length, 1);
+      assert.equal(app.getState().connect.profileName, 'tunnel');
+
+      await app.dispatchKeyAction({ type: 'submit' });
       await flushMicrotasks();
-      assert.equal(app.getState().view, 'connect');
-      assert.match(app.getState().connect.errorMessage ?? '', /401 Unauthorized/);
+      assert.equal(app.getState().view, 'sessions');
+
+      const tokenFile = path.join(tmpDir, 'tokens', 'tunnel.token');
+      assert.equal(fs.statSync(path.join(tmpDir, 'tokens')).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o600);
+      assert.equal(fs.readFileSync(tokenFile, 'utf8').trim(), 'paired-secret-token-xyz');
+      const profilesRaw = fs.readFileSync(profilesPath, 'utf8');
+      assert.equal(profilesRaw.includes('paired-secret-token-xyz'), false);
+      assert.equal(profilesRaw.includes('PAIR888x'), false);
+      const saved = loadProfiles({ path: profilesPath }).profiles.tunnel;
+      assert.deepEqual(saved?.tokenRef, { kind: 'bearer', file: tokenFile });
+      assert.equal(saved?.kind, 'opentunnel');
 
       await app.stop();
       await app.done;
@@ -1290,78 +1343,97 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
     }
   });
 
-  it('redeems pairing code in connect view into 0o600 token file without consuming code on Test', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencard-gui-pair-'));
+  it('Alt r asks the server for a pairing code and shows a clear error when refused', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencard-gui-altr-'));
     try {
       const profilesPath = path.join(tmpDir, 'profiles.json');
       saveProfiles(createDefaultProfilesConfig(), { path: profilesPath });
 
-      const mem = createMemoryBackend();
-      const spy = createRawClientSpy({ pairToken: 'paired-secret-token-xyz' });
-
-      const app = createOpenCardApp({
-        initialView: 'connect',
-        profilesConfig: loadProfiles({ path: profilesPath }),
-        profilesPath,
-        env: {},
-        cwd: tmpDir,
-        homeDir: tmpDir,
-        dir: tmpDir,
-        stdin: new FakeStdin(true),
-        stdout: new FakeStdout(40, 13),
-        displayBackend: mem,
-        makeClient: spy.makeClient,
-        attachProcessSignals: false,
-      });
-
+      const spy = createRawClientSpy();
+      const app = makeConnectApp(tmpDir, profilesPath, spy.makeClient);
       await app.start();
-      // Select '+ New' slot (connectBtn -> testBtn -> deleteBtn -> profileSelect), set name 'tunnel', authMethod 'pair-code', secret 'PAIR-888'
-      await app.dispatchKeyAction({ type: 'nav_down' }); // testBtn
-      await app.dispatchKeyAction({ type: 'nav_down' }); // deleteBtn
-      await app.dispatchKeyAction({ type: 'nav_down' }); // profileSelect
-      await app.dispatchKeyAction({ type: 'cursor_right' }); // + New
-      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // profileName
-      await app.dispatchKeyAction({ type: 'input', text: 'tunnel' });
-      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // kind
-      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // baseUrl
-      await app.dispatchKeyAction({ type: 'clear_line' });
-      await app.dispatchKeyAction({ type: 'input', text: 'https://tunnel.example.test' });
-      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // authMethod ('bearer')
-      await app.dispatchKeyAction({ type: 'cursor_right' }); // 'pair-code'
-      assert.equal(app.getState().connect.authMethod, 'pair-code');
-      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // secret
-      await app.dispatchKeyAction({ type: 'input', text: 'PAIR-888' });
-
-      // Test must NOT consume the single-use pairing code!
-      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // connectBtn
-      await app.dispatchKeyAction({ type: 'cycle_option', direction: 1 }); // testBtn
+      await app.dispatchKeyAction({ type: 'add_item' });
       await app.dispatchKeyAction({ type: 'submit' });
-      assert.equal(spy.calls.serverConnect.length, 0);
-      assert.equal(spy.calls.serverInfo, 1);
-
-      // Connect redeems the pairing code and writes 0o600 token file in 0o700 tokens/
-      await app.dispatchKeyAction({ type: 'cursor_left' }); // connectBtn
-      await app.dispatchKeyAction({ type: 'submit' });
-      await flushMicrotasks();
-
-      assert.deepEqual(spy.calls.serverConnect, [{ code: 'PAIR-888' }]);
-      assert.equal(app.getState().view, 'sessions');
-
-      const tokenFile = path.join(tmpDir, 'tokens', 'tunnel.token');
-      assert.equal(fs.statSync(path.join(tmpDir, 'tokens')).mode & 0o777, 0o700);
-      assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o600);
-      assert.equal(fs.readFileSync(tokenFile, 'utf8').trim(), 'paired-secret-token-xyz');
-
-      const profilesRaw = fs.readFileSync(profilesPath, 'utf8');
-      assert.equal(profilesRaw.includes('paired-secret-token-xyz'), false);
-      assert.equal(profilesRaw.includes('PAIR-888'), false);
-      assert.deepEqual(loadProfiles({ path: profilesPath }).profiles.tunnel?.tokenRef, {
-        kind: 'bearer',
-        file: tokenFile,
-      });
-
+      await app.dispatchKeyAction({ type: 'input', text: '10.0.0.5:4096' });
+      await app.dispatchKeyAction({ type: 'request_pair_code' });
+      assert.deepEqual(spy.calls.serverConnect, [{ code: '654321' }]);
+      assert.equal(app.getState().connect.step, 3);
+      assert.equal(app.getState().connect.baseUrl, 'http://10.0.0.5:4096');
       await app.stop();
       await app.done;
+
+      const refusing = createRawClientSpy({ pairError: new Error('403 Forbidden') });
+      const app2 = makeConnectApp(tmpDir, profilesPath, refusing.makeClient);
+      await app2.start();
+      await app2.dispatchKeyAction({ type: 'add_item' });
+      await app2.dispatchKeyAction({ type: 'submit' });
+      await app2.dispatchKeyAction({ type: 'input', text: '10.0.0.5:4096' });
+      await app2.dispatchKeyAction({ type: 'request_pair_code' });
+      assert.equal(app2.getState().connect.step, 2);
+      assert.match(app2.getState().connect.errorMessage ?? '', /Server refused to pair.*403 Forbidden/);
+      await app2.stop();
+      await app2.done;
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the --display tui fallback for the servers list and wizard at 40 cols', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencard-tui-servers-'));
+    try {
+      const profilesPath = path.join(tmpDir, 'profiles.json');
+      saveProfiles(createDefaultProfilesConfig(), { path: profilesPath });
+      const app = makeConnectApp(tmpDir, profilesPath, createRawClientSpy().makeClient, {
+        displayBackend: undefined,
+        canvas: undefined,
+      });
+      await app.start();
+      const frame = app.getLastFrame().join('\n');
+      assert.match(frame, /Servers \(1 saved\)/);
+      assert.match(frame, /\+ Add server/);
+      await app.dispatchKeyAction({ type: 'add_item' });
+      assert.match(app.getLastFrame().join('\n'), /Add server 1\/3/);
+      assert.ok(app.getLastFrame().every((line) => line.length <= 40));
+      await app.stop();
+      await app.done;
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-opens the openOnBoot server after the countdown unless a key is pressed', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencard-gui-boot-'));
+    try {
+      const profilesPath = path.join(tmpDir, 'profiles.json');
+      const cfg = createDefaultProfilesConfig();
+      cfg.profiles.devbox = {
+        kind: 'tailscale',
+        baseUrl: 'http://100.84.12.7:4096',
+        tokenRef: { kind: 'none' },
+      };
+      cfg.openOnBoot = 'devbox';
+      saveProfiles(cfg, { path: profilesPath });
+      const spy = createRawClientSpy();
+
+      const app = makeConnectApp(tmpDir, profilesPath, spy.makeClient, { autoOpenDelayMs: 20 });
+      await app.start();
+      assert.equal(app.getState().view, 'servers');
+      assert.equal(app.getState().connect.autoOpen?.name, 'devbox');
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      await flushMicrotasks();
+      assert.equal(app.getState().view, 'sessions');
+      assert.equal(app.getState().profileName, 'devbox');
+      await app.stop();
+      await app.done;
+
+      const app2 = makeConnectApp(tmpDir, profilesPath, spy.makeClient, { autoOpenDelayMs: 20 });
+      await app2.start();
+      await app2.dispatchKeyAction({ type: 'nav_down' });
+      assert.equal(app2.getState().connect.autoOpen, undefined);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.equal(app2.getState().view, 'servers');
+      await app2.stop();
+      await app2.done;
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -1459,7 +1531,7 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
       // switch_server via Alt+g from chat/modal stops active SessionSync and returns to connect
       stdin.pushBytes('\x1bg');
       await flushMicrotasks();
-      assert.equal(app.getState().view, 'connect');
+      assert.equal(app.getState().view, 'servers');
       assert.equal(syncs[0]?.stopped, true);
       assert.equal(app.getState().permission, null);
       assert.equal(app.getState().form, null);
@@ -1483,7 +1555,7 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
       await app2.start();
       assert.equal(app2.getState().view, 'sessions');
       await app2.dispatchKeyAction({ type: 'back' });
-      assert.equal(app2.getState().view, 'connect');
+      assert.equal(app2.getState().view, 'servers');
       await app2.stop();
       await app2.done;
 

@@ -40,10 +40,14 @@ export interface Profile {
   tokenRef?: AuthRef;
   headers?: Record<string, string>;
   sshTunnel?: SshTunnelHint;
+  /** ISO timestamp of the last successful connect (shown in the servers list). */
+  lastUsedAt?: string;
 }
 
 export interface ProfilesConfig {
   defaultProfile?: string;
+  /** Profile opened automatically after the 3s boot countdown. */
+  openOnBoot?: string;
   profiles: Record<string, Profile>;
 }
 
@@ -65,6 +69,7 @@ export interface ProfileSummary {
   name: string;
   profile: Profile;
   isDefault: boolean;
+  openOnBoot?: boolean;
 }
 
 export interface ResolvedProfileAuth {
@@ -144,6 +149,7 @@ function cloneProfile(profile: Profile): Profile {
     ...(profile.tokenRef !== undefined ? { tokenRef: { ...profile.tokenRef } } : {}),
     ...(profile.headers !== undefined ? { headers: { ...profile.headers } } : {}),
     ...(profile.sshTunnel !== undefined ? { sshTunnel: { ...profile.sshTunnel } } : {}),
+    ...(profile.lastUsedAt !== undefined ? { lastUsedAt: profile.lastUsedAt } : {}),
   };
 }
 
@@ -352,6 +358,13 @@ function validateProfile(raw: unknown, name: string): Profile {
   const sshTunnel =
     raw.sshTunnel !== undefined ? validateSshTunnel(raw.sshTunnel, name) : undefined;
 
+  if (
+    raw.lastUsedAt !== undefined &&
+    (typeof raw.lastUsedAt !== "string" || Number.isNaN(Date.parse(raw.lastUsedAt)))
+  ) {
+    throw new Error(`Profile "${name}".lastUsedAt must be an ISO date string`);
+  }
+
   return {
     kind: raw.kind,
     baseUrl: raw.baseUrl.trim().replace(/\/+$/, ""),
@@ -359,6 +372,7 @@ function validateProfile(raw: unknown, name: string): Profile {
     ...(tokenRef !== undefined ? { tokenRef } : {}),
     ...(headers !== undefined ? { headers } : {}),
     ...(sshTunnel !== undefined ? { sshTunnel } : {}),
+    ...(raw.lastUsedAt !== undefined ? { lastUsedAt: raw.lastUsedAt } : {}),
   };
 }
 
@@ -400,8 +414,22 @@ export function validateProfilesConfig(raw: unknown): ProfilesConfig {
     }
   }
 
+  let openOnBoot: string | undefined;
+  if (raw.openOnBoot !== undefined) {
+    if (typeof raw.openOnBoot !== "string" || raw.openOnBoot.trim() === "") {
+      throw new Error("openOnBoot must be a non-empty profile name");
+    }
+    openOnBoot = raw.openOnBoot.trim();
+    if (!(openOnBoot in profiles)) {
+      throw new Error(
+        `openOnBoot "${openOnBoot}" does not match any configured profile (${Object.keys(profiles).join(", ")})`,
+      );
+    }
+  }
+
   return {
     ...(defaultProfile !== undefined ? { defaultProfile } : {}),
+    ...(openOnBoot !== undefined ? { openOnBoot } : {}),
     profiles,
   };
 }
@@ -438,6 +466,7 @@ function sanitizeProfileForSave(profile: Profile): Profile {
     ...(tokenRef !== undefined ? { tokenRef } : {}),
     ...(headers !== undefined ? { headers } : {}),
     ...(profile.sshTunnel !== undefined ? { sshTunnel: { ...profile.sshTunnel } } : {}),
+    ...(profile.lastUsedAt !== undefined ? { lastUsedAt: profile.lastUsedAt } : {}),
   };
 }
 
@@ -451,6 +480,7 @@ export function sanitizeProfilesConfig(config: ProfilesConfig): ProfilesConfig {
   }
   return {
     ...(config.defaultProfile !== undefined ? { defaultProfile: config.defaultProfile } : {}),
+    ...(config.openOnBoot !== undefined ? { openOnBoot: config.openOnBoot } : {}),
     profiles,
   };
 }
@@ -594,6 +624,7 @@ export function upsertProfile(
   const nextDefault = setAsDefault ? trimmed : config.defaultProfile;
   return validateProfilesConfig({
     ...(nextDefault !== undefined ? { defaultProfile: nextDefault } : {}),
+    ...(config.openOnBoot !== undefined ? { openOnBoot: config.openOnBoot } : {}),
     profiles: nextProfiles,
   });
 }
@@ -625,9 +656,11 @@ export function deleteProfile(config: ProfilesConfig, name: string): ProfilesCon
   if (nextDefault === trimmed) {
     nextDefault = "local" in nextProfiles ? "local" : remainingNames[0];
   }
+  const nextOpenOnBoot = config.openOnBoot === trimmed ? undefined : config.openOnBoot;
 
   return validateProfilesConfig({
     ...(nextDefault !== undefined ? { defaultProfile: nextDefault } : {}),
+    ...(nextOpenOnBoot !== undefined ? { openOnBoot: nextOpenOnBoot } : {}),
     profiles: nextProfiles,
   });
 }
@@ -644,7 +677,38 @@ export function listProfiles(config: ProfilesConfig): ProfileSummary[] {
     name,
     profile,
     isDefault: name === effectiveDefault,
+    ...(config.openOnBoot === name ? { openOnBoot: true } : {}),
   }));
+}
+
+/**
+ * Returns a new validated ProfilesConfig with `openOnBoot` set to `name`
+ * (or cleared when `name` is undefined).
+ */
+export function setOpenOnBoot(config: ProfilesConfig, name: string | undefined): ProfilesConfig {
+  const { openOnBoot: _previous, ...rest } = config;
+  return validateProfilesConfig(name === undefined ? rest : { ...rest, openOnBoot: name });
+}
+
+/**
+ * Returns the profile marked to open on boot when its credentials resolve,
+ * so the boot countdown never starts for a profile that would fail auth.
+ */
+export function getAutoOpenProfile(
+  config: ProfilesConfig,
+  env: EnvMap = process.env,
+  homeDir: string = os.homedir(),
+): { name: string; profile: Profile } | undefined {
+  const name = config.openOnBoot;
+  const profile = name !== undefined ? config.profiles[name] : undefined;
+  if (name === undefined || !profile) {
+    return undefined;
+  }
+  try {
+    return resolveProfileAuth(profile, env, homeDir).resolved ? { name, profile } : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**

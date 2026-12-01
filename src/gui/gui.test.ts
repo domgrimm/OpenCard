@@ -41,6 +41,7 @@ import {
   renderGuiFrame,
 } from './renderer.ts';
 import type { GuiState } from './types.ts';
+import { beginAddWizard } from './views/connect.ts';
 
 function countNonBgPixels(canvas: PixelCanvas, bgColor: number): number {
   let count = 0;
@@ -384,35 +385,28 @@ describe('gui/backend (fbdev, sdl2, memory, detectDisplayKind)', () => {
 });
 
 describe('gui/views & renderer at 320x170', () => {
-  it('renders Connect screen and supports profile cycling + secret-free profile building', () => {
+  it('renders Connect wizard and builds a secret-free profile from the pairing step', () => {
     const profiles = makeProfiles();
     let connect = createConnectViewState(profiles, 'local');
     assert.equal(connect.profileName, 'local');
     assert.equal(connect.authMethod, 'basic');
 
-    // Focus profileSelect and cycle right -> workstation -> + New
-    connect = { ...connect, focus: 'profileSelect' };
-    connect = applyConnectKeyAction(connect, { type: 'cursor_right' }).state;
-    assert.equal(connect.profileName, 'workstation');
-    assert.equal(connect.kind, 'ssh-tunnel');
-
-    connect = applyConnectKeyAction(connect, { type: 'cursor_right' }).state;
+    // Wizard: + add -> step 1 (pairing link) -> step 2, type server + code
+    connect = beginAddWizard(connect);
     assert.equal(connect.isNewProfile, true);
-
-    // Edit profile name, URL, authMethod=pair-code, secret
-    connect = applyConnectKeyAction(connect, { type: 'cycle_option', direction: 1 }).state;
-    assert.equal(connect.focus, 'profileName');
-    connect = applyConnectKeyAction(connect, { type: 'input', text: 'tunnel2' }).state;
-    connect = { ...connect, focus: 'authMethod' };
-    connect = applyConnectKeyAction(connect, { type: 'cursor_right' }).state; // bearer -> pair-code
+    connect = applyConnectKeyAction(connect, { type: 'submit' }).state;
+    assert.equal(connect.step, 2);
     assert.equal(connect.authMethod, 'pair-code');
-
-    connect = { ...connect, focus: 'secret' };
+    connect = applyConnectKeyAction(connect, { type: 'input', text: 'tunnel.example.test' }).state;
+    connect = applyConnectKeyAction(connect, { type: 'cycle_option', direction: 1 }).state;
+    assert.equal(connect.focus, 'secret');
     connect = applyConnectKeyAction(connect, { type: 'input', text: 'PAIR-1234' }).state;
+    connect = { ...connect, profileName: 'tunnel2' };
     const built = buildProfileFromConnectState(connect, '~/.config/opencard/tunnel2.token');
     assert.equal(built.name, 'tunnel2');
     assert.equal(built.isPairCode, true);
     assert.equal(built.secret, 'PAIR-1234');
+    assert.equal(built.profile.baseUrl, 'http://tunnel.example.test');
     assert.equal(built.profile.tokenRef?.kind, 'bearer');
     assert.equal(built.profile.tokenRef?.file, '~/.config/opencard/tunnel2.token');
 
