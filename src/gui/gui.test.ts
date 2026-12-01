@@ -285,7 +285,7 @@ describe('gui/backend (fbdev, sdl2, memory, detectDisplayKind)', () => {
     }
   });
 
-  it('provides memory backend, SDL2 event mapping, clean SDL2 non-Bun error, and display detection', async () => {
+  it('provides memory backend, SDL2 event mapping, clean SDL2 errors, and display detection', async () => {
     const mem = createMemoryBackend();
     const canvas = new PixelCanvas();
     canvas.clear(rgb(12, 34, 56));
@@ -299,7 +299,27 @@ describe('gui/backend (fbdev, sdl2, memory, detectDisplayKind)', () => {
     mem.close();
     assert.equal(mem.closed, true);
 
-    await assert.rejects(() => createSdl2Backend(), /Bun runtime/i);
+    const runningInBun =
+      typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
+    if (runningInBun) {
+      await assert.rejects(
+        () => createSdl2Backend({ env: {} }),
+        /DISPLAY or WAYLAND_DISPLAY/i,
+      );
+      await assert.rejects(
+        () =>
+          createSdl2Backend({
+            env: { DISPLAY: ':0' },
+            sdlLibPath: '/nonexistent/libSDL2-2.0.so.0',
+          }),
+        /libSDL2|Failed to load/i,
+      );
+    } else {
+      await assert.rejects(
+        () => createSdl2Backend({ env: {} }),
+        /Bun runtime/i,
+      );
+    }
 
     // SDL_Event decoding (quit, keydown, textinput)
     const quitBuf = new Uint8Array(64);
