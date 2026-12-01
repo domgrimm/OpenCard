@@ -125,7 +125,8 @@ export function getGuiKeyContext(state: GuiState): KeyContext {
     return 'connect';
   }
   if (state.activeView === 'sessions') {
-    return 'sessions';
+    // Picker context has no bare-letter bindings, so typed text reaches the filter.
+    return state.sessions.filtering ? 'picker' : 'sessions';
   }
   return 'chat';
 }
@@ -152,7 +153,7 @@ export function renderGuiFrame(
   } else if (state.activeView === 'sessions') {
     renderSessionsView(state, target, nowMs);
   } else {
-    renderChatView(state, target);
+    renderChatView(state, target, nowMs);
   }
 
   if (state.activeView !== 'chat' && state.picker !== null) {

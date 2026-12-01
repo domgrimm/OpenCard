@@ -276,6 +276,8 @@ export interface SessionSyncState {
   sessionID: string;
   connectionPhase: ConnectionPhase;
   reconnectAttempt: number;
+  /** Epoch ms when the pending backoff retry fires (set only while waiting). */
+  nextRetryAt?: number;
   lastConnectedAt?: number;
   lastResyncAt?: number;
   lastError?: Error;
@@ -316,6 +318,8 @@ export interface SessionSync {
   waitForConnected(signal?: AbortSignal): Promise<SessionSyncState>;
   getState(): SessionSyncState;
   subscribe(listener: SessionSyncListener): () => void;
+  /** Skip the remaining backoff wait and reconnect now (no-op unless waiting). */
+  retryNow(): void;
 }
 
 export interface OpenCardClient {
@@ -863,6 +867,8 @@ export function createSessionSync(
   let usage: SessionUsageSummary | undefined;
   let connectionPhase: ConnectionPhase = "idle";
   let reconnectAttempt = 0;
+  let nextRetryAt: number | undefined;
+  let retryWake: AbortController | undefined;
   let lastConnectedAt: number | undefined;
   let lastResyncAt: number | undefined;
   let lastError: Error | undefined;
@@ -900,6 +906,7 @@ export function createSessionSync(
       sessionID,
       connectionPhase,
       reconnectAttempt,
+      ...(nextRetryAt !== undefined ? { nextRetryAt } : {}),
       ...(lastConnectedAt !== undefined ? { lastConnectedAt } : {}),
       ...(lastResyncAt !== undefined ? { lastResyncAt } : {}),
       ...(lastError !== undefined ? { lastError } : {}),
@@ -1640,10 +1647,20 @@ export function createSessionSync(
             break;
           }
 
+          const delayMs = computeBackoffDelay(reconnectAttempt, options.backoff);
+          const wake = new AbortController();
+          const detachWake = linkAbortSignals(signal, wake);
+          retryWake = wake;
+          nextRetryAt = Date.now() + delayMs;
           connectionPhase = "reconnecting";
           notify();
-          const delayMs = computeBackoffDelay(reconnectAttempt, options.backoff);
-          await sleep(delayMs, signal);
+          try {
+            await sleep(delayMs, wake.signal);
+          } finally {
+            detachWake();
+            retryWake = undefined;
+            nextRetryAt = undefined;
+          }
         }
       }
     } finally {
@@ -1709,6 +1726,9 @@ export function createSessionSync(
       return () => {
         listeners.delete(listener);
       };
+    },
+    retryNow() {
+      retryWake?.abort();
     },
   };
 }
