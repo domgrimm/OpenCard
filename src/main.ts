@@ -38,7 +38,9 @@ import {
   type ResolvedDisplayMode,
 } from './gui/backend.ts';
 import { getGuiKeyContext, renderGuiFrame } from './gui/renderer.ts';
-import type { ConnectViewState, GuiState, GuiView } from './gui/types.ts';
+import type { ConnectViewState, GuiState, GuiView, PasteViewState } from './gui/types.ts';
+import { buildPasteReceived, formatPasteVisitor } from './gui/views/paste.ts';
+import { startPasteBridge, type PasteBridge, type PasteBridgeOptions } from './pastebridge.ts';
 import {
   applyConnectKeyAction,
   buildProfileFromConnectState,
@@ -187,6 +189,8 @@ export interface OpenCardAppOptions {
   readonly escTimeoutMs?: number;
   readonly attachProcessSignals?: boolean;
   readonly onExit?: (code: number) => void;
+  /** Override the LAN paste bridge (tests bind to 127.0.0.1). */
+  readonly startPasteBridge?: (options: PasteBridgeOptions) => PasteBridge;
 }
 
 export interface OpenCardApp {
@@ -1338,6 +1342,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       picker: pickerState,
       permission: effectivePermission,
       form: effectiveForm,
+      paste: pasteState,
       spinnerTick,
     };
   }
@@ -1943,6 +1948,10 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       }
       return;
     }
+    if (action.type === 'paste_remote') {
+      openPaste();
+      return;
+    }
 
     const res = applyConnectKeyAction(connectState, action);
     connectState = res.state;
@@ -1977,6 +1986,111 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     }
 
     render();
+  }
+
+  // --- Paste from other device: one-shot LAN bridge (src/pastebridge.ts) ---
+  let pasteState: PasteViewState | null = null;
+  let pasteBridge: PasteBridge | undefined;
+  let pasteTicker: ReturnType<typeof setInterval> | undefined;
+
+  function closePaste(): void {
+    const bridge = pasteBridge;
+    pasteBridge = undefined;
+    bridge?.stop();
+    if (pasteTicker !== undefined) {
+      clearInterval(pasteTicker);
+      pasteTicker = undefined;
+    }
+    pasteState = null;
+  }
+
+  function openPaste(): void {
+    closePaste();
+    if (!displayBackend) {
+      connectState = { ...connectState, errorMessage: 'Paste from other device needs the pixel display' };
+      render();
+      return;
+    }
+    const visitors: string[] = [];
+    let bridge: PasteBridge | undefined;
+    try {
+      bridge = (options.startPasteBridge ?? startPasteBridge)({
+        onVisit: (ip) => {
+          if (pasteBridge !== bridge || pasteState?.phase !== 'waiting') return;
+          if (!visitors.includes(ip)) visitors.push(ip);
+          const latest = formatPasteVisitor(visitors[visitors.length - 1]!, bridge!.host);
+          const visitedBy = visitors.length > 1 ? `${latest} +${visitors.length - 1}` : latest;
+          pasteState = { ...pasteState, visitedBy };
+          render();
+        },
+        onReceive: (payload) => {
+          if (pasteBridge !== bridge) return;
+          closePaste();
+          pasteState = {
+            phase: 'confirm',
+            received: buildPasteReceived(payload, connectState.baseUrl, Date.now()),
+          };
+          render();
+        },
+        onClose: (reason) => {
+          if (pasteBridge !== bridge || (reason !== 'expired' && reason !== 'abuse')) return;
+          closePaste();
+          pasteState = {
+            phase: 'error',
+            error: reason === 'expired'
+              ? 'The address expired.'
+              : 'Too many wrong requests. The address is closed.',
+          };
+          render();
+        },
+      });
+    } catch (err) {
+      pasteState = { phase: 'error', error: getErrorMessage(err) };
+      render();
+      return;
+    }
+    pasteBridge = bridge;
+    pasteState = { phase: 'waiting', url: bridge.url, expiresAt: bridge.expiresAt, encrypted: bridge.encrypted };
+    pasteTicker = setInterval(render, 1000);
+    render();
+  }
+
+  async function handlePasteAction(action: KeyAction): Promise<void> {
+    const received = pasteState?.phase === 'confirm' ? pasteState.received : undefined;
+    switch (action.type) {
+      case 'back':
+      case 'interrupt':
+      case 'reject':
+        if (action.type === 'reject' && !received) return;
+        closePaste();
+        render();
+        return;
+      case 'regenerate':
+        if (!received) openPaste();
+        return;
+      case 'submit':
+      case 'edit_item': {
+        if (!received) return;
+        closePaste();
+        connectState = {
+          ...connectState,
+          baseUrl: received.server || connectState.baseUrl,
+          baseUrlCursor: (received.server || connectState.baseUrl).length,
+          authMethod: 'pair-code',
+          secret: received.code,
+          secretCursor: received.code.length,
+          focus: received.server ? 'secret' : 'baseUrl',
+          errorMessage: received.server || action.type === 'edit_item' ? undefined : 'Enter the server address',
+          statusMessage: undefined,
+        };
+        if (action.type === 'submit' && received.server) {
+          await executeConnectAndSave();
+          return;
+        }
+        render();
+        return;
+      }
+    }
   }
 
   async function openSession(sessionID: string, sessionInfo?: SessionInfo): Promise<void> {
@@ -2631,6 +2745,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       return;
     }
     if (action.type === 'switch_server') {
+      closePaste();
       await switchToConnect();
       return;
     }
@@ -2639,6 +2754,9 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     switch (context) {
       case 'connect':
         await handleConnectAction(action);
+        return;
+      case 'paste':
+        await handlePasteAction(action);
         return;
       case 'sessions':
         await handleSessionsAction(action);
@@ -2828,6 +2946,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   async function stop(): Promise<void> {
     if (stopped) return;
     stopped = true;
+    closePaste();
     clearEscTimer();
     if (pollTimer !== undefined) {
       clearInterval(pollTimer);
