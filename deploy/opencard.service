@@ -1,0 +1,40 @@
+# Systemd unit for OpenCard on M5Stack CardputerZero (Debian / RPi OS aarch64).
+#
+# Display / TTY notes:
+# - CardputerZero uses a 320x170 framebuffer console (~40x13 cells) on /dev/tty1.
+# - This unit claims /dev/tty1 and conflicts with getty@tty1.service so the login
+#   prompt does not compete for keyboard stdin or overwrite the TUI.
+# - TERM=linux matches the Linux VT framebuffer console. If you wrap opencard in
+#   fbterm/kmscon or target a different console, override TTYPath and TERM in
+#   /etc/opencard/opencard.env (for example TERM=xterm-256color).
+# - Put OPENCARD_PROFILE and token env vars (OPENCODE_TOKEN / OPENCODE_PASSWORD)
+#   in /etc/opencard/opencard.env (chmod 0600); never store secrets in profiles.json.
+
+[Unit]
+Description=OpenCard OpenCode Terminal Client
+Documentation=https://opencode.ai/docs/
+After=network-online.target systemd-user-sessions.service getty@tty1.service
+Wants=network-online.target
+Conflicts=getty@tty1.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/etc/opencard
+Environment=OPENCARD_PROFILE=local
+Environment=OPENCARD_PROFILES=/etc/opencard/profiles.json
+Environment=TERM=linux
+EnvironmentFile=-/etc/opencard/opencard.env
+ExecStart=/usr/local/bin/opencard --profile ${OPENCARD_PROFILE}
+Restart=always
+RestartSec=3
+StandardInput=tty
+StandardOutput=tty
+StandardError=journal
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+
+[Install]
+WantedBy=multi-user.target

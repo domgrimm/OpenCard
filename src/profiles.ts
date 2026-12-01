@@ -1,0 +1,612 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export const PROFILE_KINDS = [
+  "local",
+  "ssh-tunnel",
+  "tailscale",
+  "reverse-proxy",
+  "opentunnel",
+] as const;
+
+export type ProfileKind = (typeof PROFILE_KINDS)[number];
+
+export const AUTH_KINDS = ["bearer", "basic", "none"] as const;
+
+export type AuthKind = (typeof AUTH_KINDS)[number];
+
+export interface AuthRef {
+  kind: AuthKind;
+  /** Environment variable name holding the token or password (e.g. OPENCODE_TOKEN, OPENCODE_PASSWORD). */
+  env?: string;
+  /** Path to a file containing the token or password (supports ~/ expansion). */
+  file?: string;
+  /** HTTP Basic auth username (defaults to "opencode"). */
+  username?: string;
+}
+
+export interface SshTunnelHint {
+  host: string;
+  remotePort?: number;
+  localPort?: number;
+  command?: string;
+}
+
+export interface Profile {
+  kind: ProfileKind;
+  baseUrl: string;
+  description?: string;
+  tokenRef?: AuthRef;
+  headers?: Record<string, string>;
+  sshTunnel?: SshTunnelHint;
+}
+
+export interface ProfilesConfig {
+  defaultProfile?: string;
+  profiles: Record<string, Profile>;
+}
+
+export type EnvMap = Record<string, string | undefined>;
+
+export interface LoadProfilesOptions {
+  path?: string;
+  env?: EnvMap;
+  cwd?: string;
+}
+
+export interface SaveProfilesOptions {
+  path?: string;
+  env?: EnvMap;
+  cwd?: string;
+}
+
+export interface ProfileSummary {
+  name: string;
+  profile: Profile;
+  isDefault: boolean;
+}
+
+export interface ResolvedProfileAuth {
+  headers: Record<string, string>;
+  authorization?: string;
+  resolved: boolean;
+  missingRef?: AuthRef;
+}
+
+export const DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:4096";
+export const PROFILES_FILE_NAME = "profiles.json";
+export const PROFILES_ENV_VAR = "OPENCARD_PROFILES";
+export const PROFILES_FILE_MODE = 0o600;
+
+export const DEFAULT_LOCAL_PROFILE: Profile = {
+  kind: "local",
+  baseUrl: DEFAULT_LOCAL_BASE_URL,
+  description: "Local OpenCode server (127.0.0.1:4096)",
+  tokenRef: {
+    kind: "basic",
+    env: "OPENCODE_PASSWORD",
+    username: "opencode",
+  },
+};
+
+const FORBIDDEN_SECRET_KEYS = new Set([
+  "token",
+  "password",
+  "secret",
+  "value",
+  "apikey",
+  "api_key",
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isProfileKind(value: unknown): value is ProfileKind {
+  return typeof value === "string" && (PROFILE_KINDS as readonly string[]).includes(value);
+}
+
+function isAuthKind(value: unknown): value is AuthKind {
+  return typeof value === "string" && (AUTH_KINDS as readonly string[]).includes(value);
+}
+
+function expandHome(filePath: string, homeDir: string = os.homedir()): string {
+  if (filePath === "~") return homeDir;
+  if (filePath.startsWith("~/") || filePath.startsWith("~\\")) {
+    return path.join(homeDir, filePath.slice(2));
+  }
+  return filePath;
+}
+
+function cloneProfile(profile: Profile): Profile {
+  return {
+    kind: profile.kind,
+    baseUrl: profile.baseUrl,
+    ...(profile.description !== undefined ? { description: profile.description } : {}),
+    ...(profile.tokenRef !== undefined ? { tokenRef: { ...profile.tokenRef } } : {}),
+    ...(profile.headers !== undefined ? { headers: { ...profile.headers } } : {}),
+    ...(profile.sshTunnel !== undefined ? { sshTunnel: { ...profile.sshTunnel } } : {}),
+  };
+}
+
+/**
+ * Returns a fresh default configuration containing only the in-memory `local` profile.
+ */
+export function createDefaultProfilesConfig(): ProfilesConfig {
+  return {
+    defaultProfile: "local",
+    profiles: {
+      local: cloneProfile(DEFAULT_LOCAL_PROFILE),
+    },
+  };
+}
+
+/**
+ * Resolves the profiles.json path from an explicit override, OPENCARD_PROFILES, or cwd.
+ */
+export function resolveProfilesPath(
+  customPath?: string,
+  env: EnvMap = process.env,
+  cwd: string = process.cwd(),
+): string {
+  const candidate = customPath?.trim() || env[PROFILES_ENV_VAR]?.trim();
+  if (!candidate) {
+    return path.resolve(cwd, PROFILES_FILE_NAME);
+  }
+  return path.resolve(cwd, expandHome(candidate));
+}
+
+function normalizeOptions(
+  options?: LoadProfilesOptions | SaveProfilesOptions | string,
+): { path?: string; env: EnvMap; cwd: string } {
+  if (typeof options === "string") {
+    return { path: options, env: process.env, cwd: process.cwd() };
+  }
+  return {
+    path: options?.path,
+    env: options?.env ?? process.env,
+    cwd: options?.cwd ?? process.cwd(),
+  };
+}
+
+function assertNoSecretKeys(obj: Record<string, unknown>, context: string): void {
+  for (const key of Object.keys(obj)) {
+    if (FORBIDDEN_SECRET_KEYS.has(key.toLowerCase())) {
+      throw new Error(
+        `${context} must store a token reference (env/file), never a literal "${key}" secret`,
+      );
+    }
+  }
+}
+
+function validateAuthRef(raw: unknown, profileName: string): AuthRef {
+  if (!isPlainObject(raw)) {
+    throw new Error(`Profile "${profileName}".tokenRef must be an object`);
+  }
+  assertNoSecretKeys(raw, `Profile "${profileName}".tokenRef`);
+
+  if (!isAuthKind(raw.kind)) {
+    throw new Error(
+      `Profile "${profileName}".tokenRef.kind must be one of: ${AUTH_KINDS.join(", ")}`,
+    );
+  }
+  if (raw.env !== undefined && (typeof raw.env !== "string" || raw.env.trim() === "")) {
+    throw new Error(`Profile "${profileName}".tokenRef.env must be a non-empty string`);
+  }
+  if (raw.file !== undefined && (typeof raw.file !== "string" || raw.file.trim() === "")) {
+    throw new Error(`Profile "${profileName}".tokenRef.file must be a non-empty string`);
+  }
+  if (raw.username !== undefined && (typeof raw.username !== "string" || raw.username.trim() === "")) {
+    throw new Error(`Profile "${profileName}".tokenRef.username must be a non-empty string`);
+  }
+
+  return {
+    kind: raw.kind,
+    ...(raw.env !== undefined ? { env: raw.env.trim() } : {}),
+    ...(raw.file !== undefined ? { file: raw.file.trim() } : {}),
+    ...(raw.username !== undefined ? { username: raw.username.trim() } : {}),
+  };
+}
+
+function validateSshTunnel(raw: unknown, profileName: string): SshTunnelHint {
+  if (!isPlainObject(raw)) {
+    throw new Error(`Profile "${profileName}".sshTunnel must be an object`);
+  }
+  if (typeof raw.host !== "string" || raw.host.trim() === "") {
+    throw new Error(`Profile "${profileName}".sshTunnel.host must be a non-empty string`);
+  }
+  if (raw.remotePort !== undefined && (typeof raw.remotePort !== "number" || !Number.isInteger(raw.remotePort) || raw.remotePort <= 0 || raw.remotePort > 65535)) {
+    throw new Error(`Profile "${profileName}".sshTunnel.remotePort must be a valid TCP port`);
+  }
+  if (raw.localPort !== undefined && (typeof raw.localPort !== "number" || !Number.isInteger(raw.localPort) || raw.localPort <= 0 || raw.localPort > 65535)) {
+    throw new Error(`Profile "${profileName}".sshTunnel.localPort must be a valid TCP port`);
+  }
+  if (raw.command !== undefined && typeof raw.command !== "string") {
+    throw new Error(`Profile "${profileName}".sshTunnel.command must be a string`);
+  }
+
+  return {
+    host: raw.host.trim(),
+    ...(raw.remotePort !== undefined ? { remotePort: raw.remotePort } : {}),
+    ...(raw.localPort !== undefined ? { localPort: raw.localPort } : {}),
+    ...(raw.command !== undefined ? { command: raw.command } : {}),
+  };
+}
+
+function validateProfile(raw: unknown, name: string): Profile {
+  if (!isPlainObject(raw)) {
+    throw new Error(`Profile "${name}" must be an object`);
+  }
+  assertNoSecretKeys(raw, `Profile "${name}"`);
+
+  if (!isProfileKind(raw.kind)) {
+    throw new Error(
+      `Profile "${name}".kind must be one of: ${PROFILE_KINDS.join(", ")}`,
+    );
+  }
+
+  if (typeof raw.baseUrl !== "string" || raw.baseUrl.trim() === "") {
+    throw new Error(`Profile "${name}".baseUrl must be a non-empty URL string`);
+  }
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(raw.baseUrl);
+  } catch {
+    throw new Error(`Profile "${name}".baseUrl is not a valid URL: ${raw.baseUrl}`);
+  }
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new Error(`Profile "${name}".baseUrl must use http:// or https://`);
+  }
+
+  if (raw.description !== undefined && typeof raw.description !== "string") {
+    throw new Error(`Profile "${name}".description must be a string`);
+  }
+
+  const tokenRef =
+    raw.tokenRef !== undefined ? validateAuthRef(raw.tokenRef, name) : undefined;
+
+  let headers: Record<string, string> | undefined;
+  if (raw.headers !== undefined) {
+    if (!isPlainObject(raw.headers)) {
+      throw new Error(`Profile "${name}".headers must be an object`);
+    }
+    headers = {};
+    for (const [k, v] of Object.entries(raw.headers)) {
+      if (typeof v !== "string") {
+        throw new Error(`Profile "${name}".headers["${k}"] must be a string`);
+      }
+      if (tokenRef && k.toLowerCase() === "authorization") {
+        throw new Error(
+          `Profile "${name}".headers must not store a literal Authorization header when tokenRef is configured`,
+        );
+      }
+      headers[k] = v;
+    }
+  }
+
+  const sshTunnel =
+    raw.sshTunnel !== undefined ? validateSshTunnel(raw.sshTunnel, name) : undefined;
+
+  return {
+    kind: raw.kind,
+    baseUrl: raw.baseUrl.trim().replace(/\/+$/, ""),
+    ...(raw.description !== undefined ? { description: raw.description } : {}),
+    ...(tokenRef !== undefined ? { tokenRef } : {}),
+    ...(headers !== undefined ? { headers } : {}),
+    ...(sshTunnel !== undefined ? { sshTunnel } : {}),
+  };
+}
+
+/**
+ * Validates an untrusted parsed JSON value into a normalized ProfilesConfig.
+ */
+export function validateProfilesConfig(raw: unknown): ProfilesConfig {
+  if (!isPlainObject(raw)) {
+    throw new Error("Profiles config must be a JSON object");
+  }
+  if (!isPlainObject(raw.profiles)) {
+    throw new Error('Profiles config must include a "profiles" object');
+  }
+
+  const entries = Object.entries(raw.profiles);
+  if (entries.length === 0) {
+    throw new Error("Profiles config must define at least one profile");
+  }
+
+  const profiles: Record<string, Profile> = {};
+  for (const [name, entry] of entries) {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      throw new Error("Profile names must be non-empty strings");
+    }
+    profiles[trimmed] = validateProfile(entry, trimmed);
+  }
+
+  let defaultProfile: string | undefined;
+  if (raw.defaultProfile !== undefined) {
+    if (typeof raw.defaultProfile !== "string" || raw.defaultProfile.trim() === "") {
+      throw new Error("defaultProfile must be a non-empty string");
+    }
+    defaultProfile = raw.defaultProfile.trim();
+    if (!(defaultProfile in profiles)) {
+      throw new Error(
+        `defaultProfile "${defaultProfile}" does not match any configured profile (${Object.keys(profiles).join(", ")})`,
+      );
+    }
+  }
+
+  return {
+    ...(defaultProfile !== undefined ? { defaultProfile } : {}),
+    profiles,
+  };
+}
+
+function sanitizeAuthRefForSave(ref: AuthRef): AuthRef {
+  return {
+    kind: ref.kind,
+    ...(ref.env !== undefined ? { env: ref.env } : {}),
+    ...(ref.file !== undefined ? { file: ref.file } : {}),
+    ...(ref.username !== undefined ? { username: ref.username } : {}),
+  };
+}
+
+function sanitizeProfileForSave(profile: Profile): Profile {
+  const tokenRef = profile.tokenRef ? sanitizeAuthRefForSave(profile.tokenRef) : undefined;
+
+  let headers: Record<string, string> | undefined;
+  if (profile.headers) {
+    const filtered: Record<string, string> = {};
+    for (const [k, v] of Object.entries(profile.headers)) {
+      // Never persist Authorization header when a tokenRef is used.
+      if (tokenRef && k.toLowerCase() === "authorization") continue;
+      filtered[k] = v;
+    }
+    if (Object.keys(filtered).length > 0) {
+      headers = filtered;
+    }
+  }
+
+  return {
+    kind: profile.kind,
+    baseUrl: profile.baseUrl,
+    ...(profile.description !== undefined ? { description: profile.description } : {}),
+    ...(tokenRef !== undefined ? { tokenRef } : {}),
+    ...(headers !== undefined ? { headers } : {}),
+    ...(profile.sshTunnel !== undefined ? { sshTunnel: { ...profile.sshTunnel } } : {}),
+  };
+}
+
+/**
+ * Strips any transient Authorization headers or unexpected secret keys before persistence.
+ */
+export function sanitizeProfilesConfig(config: ProfilesConfig): ProfilesConfig {
+  const profiles: Record<string, Profile> = {};
+  for (const [name, profile] of Object.entries(config.profiles)) {
+    profiles[name] = sanitizeProfileForSave(profile);
+  }
+  return {
+    ...(config.defaultProfile !== undefined ? { defaultProfile: config.defaultProfile } : {}),
+    profiles,
+  };
+}
+
+/**
+ * Loads profiles from disk, or falls back to an in-memory `local` profile if missing.
+ */
+export function loadProfiles(options?: LoadProfilesOptions | string): ProfilesConfig {
+  const { path: customPath, env, cwd } = normalizeOptions(options);
+  const filePath = resolveProfilesPath(customPath, env, cwd);
+
+  let rawText: string;
+  try {
+    rawText = fs.readFileSync(filePath, "utf8");
+  } catch (err) {
+    if ((err as { code?: string } | null)?.code === "ENOENT") {
+      return createDefaultProfilesConfig();
+    }
+    throw err;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    throw new Error(
+      `Failed to parse profiles file ${filePath}: ${(err as Error).message}`,
+    );
+  }
+
+  return validateProfilesConfig(parsed);
+}
+
+/**
+ * Sanitizes, validates, and atomically writes profiles.json with mode 0o600.
+ */
+export function saveProfiles(
+  config: ProfilesConfig,
+  options?: SaveProfilesOptions | string,
+): string {
+  const { path: customPath, env, cwd } = normalizeOptions(options);
+  const targetPath = resolveProfilesPath(customPath, env, cwd);
+
+  const sanitized = sanitizeProfilesConfig(config);
+  const validated = validateProfilesConfig(sanitized);
+
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+
+  const payload = `${JSON.stringify(validated, null, 2)}\n`;
+  // Write to a sibling temp file with 0o600 before renaming so secrets/refs never expose a 0o644 window.
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(targetPath)}.tmp-${process.pid}-${Date.now()}`,
+  );
+
+  try {
+    fs.writeFileSync(tmpPath, payload, { encoding: "utf8", mode: PROFILES_FILE_MODE });
+    fs.chmodSync(tmpPath, PROFILES_FILE_MODE);
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup failure when rethrowing primary write error.
+    }
+    throw err;
+  }
+
+  return targetPath;
+}
+
+/**
+ * Lists all configured profiles with their default status.
+ */
+export function listProfiles(config: ProfilesConfig): ProfileSummary[] {
+  const entries = Object.entries(config.profiles);
+  const effectiveDefault =
+    config.defaultProfile ?? ("local" in config.profiles ? "local" : entries[0]?.[0]);
+
+  return entries.map(([name, profile]) => ({
+    name,
+    profile,
+    isDefault: name === effectiveDefault,
+  }));
+}
+
+/**
+ * Selects a profile by explicit name, config.defaultProfile, `local`, or first entry.
+ */
+export function selectProfile(
+  config: ProfilesConfig,
+  name?: string,
+): { name: string; profile: Profile } {
+  const names = Object.keys(config.profiles);
+  if (names.length === 0) {
+    throw new Error("No profiles configured");
+  }
+
+  const requested = name?.trim();
+  const target =
+    requested || config.defaultProfile || ("local" in config.profiles ? "local" : names[0]);
+  if (!target) {
+    throw new Error("No profiles configured");
+  }
+
+  const profile = config.profiles[target];
+  if (!profile) {
+    throw new Error(
+      `Unknown profile "${target}". Available profiles: ${names.join(", ")}`,
+    );
+  }
+
+  return { name: target, profile };
+}
+
+/**
+ * Resolves a secret string from an AuthRef (env var first, then token file).
+ */
+export function resolveToken(
+  ref?: AuthRef,
+  env: EnvMap = process.env,
+  homeDir: string = os.homedir(),
+): string | undefined {
+  if (!ref || ref.kind === "none") {
+    return undefined;
+  }
+
+  if (ref.env) {
+    const envVal = env[ref.env];
+    if (typeof envVal === "string" && envVal.length > 0) {
+      return envVal;
+    }
+  }
+
+  if (ref.file) {
+    const resolvedPath = expandHome(ref.file, homeDir);
+    try {
+      const content = fs.readFileSync(resolvedPath, "utf8").replace(/[\r\n]+$/, "");
+      if (content.length > 0) {
+        return content;
+      }
+    } catch (err) {
+      if ((err as { code?: string } | null)?.code !== "ENOENT") {
+        throw err;
+      }
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Resolves an HTTP Authorization header value (`Bearer <token>` or `Basic <base64>`).
+ */
+export function resolveAuthHeader(
+  ref?: AuthRef,
+  env: EnvMap = process.env,
+  homeDir: string = os.homedir(),
+): string | undefined {
+  if (!ref || ref.kind === "none") {
+    return undefined;
+  }
+
+  const secret = resolveToken(ref, env, homeDir);
+  if (!secret) {
+    return undefined;
+  }
+
+  if (ref.kind === "bearer") {
+    return `Bearer ${secret}`;
+  }
+
+  const username = ref.username || "opencode";
+  const encoded = Buffer.from(`${username}:${secret}`, "utf8").toString("base64");
+  return `Basic ${encoded}`;
+}
+
+/**
+ * Resolves runtime HTTP headers and auth resolution status for a profile.
+ */
+export function resolveProfileAuth(
+  profile: Profile,
+  env: EnvMap = process.env,
+  homeDir: string = os.homedir(),
+): ResolvedProfileAuth {
+  const headers: Record<string, string> = {};
+  if (profile.headers) {
+    for (const [k, v] of Object.entries(profile.headers)) {
+      headers[k] = v;
+    }
+  }
+
+  const ref = profile.tokenRef;
+  if (!ref || ref.kind === "none") {
+    return { headers, resolved: true };
+  }
+
+  const authorization = resolveAuthHeader(ref, env, homeDir);
+  if (!authorization) {
+    return { headers, resolved: false, missingRef: ref };
+  }
+
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === "authorization") {
+      delete headers[key];
+    }
+  }
+  headers.Authorization = authorization;
+
+  return { headers, authorization, resolved: true };
+}
+
+/**
+ * Convenience helper returning ready-to-use HTTP headers for `@opencode/client`.
+ */
+export function resolveProfileHeaders(
+  profile: Profile,
+  env: EnvMap = process.env,
+  homeDir: string = os.homedir(),
+): Record<string, string> {
+  return resolveProfileAuth(profile, env, homeDir).headers;
+}

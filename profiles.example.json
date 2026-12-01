@@ -1,0 +1,59 @@
+{
+  "defaultProfile": "local",
+  "profiles": {
+    "local": {
+      "kind": "local",
+      "baseUrl": "http://127.0.0.1:4096",
+      "description": "Local OpenCode server on device (opencode serve --port 4096)",
+      "tokenRef": {
+        "kind": "basic",
+        "env": "OPENCODE_PASSWORD",
+        "username": "opencode"
+      }
+    },
+    "ssh-tunnel": {
+      "kind": "ssh-tunnel",
+      "baseUrl": "http://127.0.0.1:4096",
+      "description": "Remote OpenCode server forwarded over SSH tunnel",
+      "sshTunnel": {
+        "host": "user@workstation.example.net",
+        "remotePort": 49374,
+        "localPort": 4096,
+        "command": "ssh -N -L 4096:127.0.0.1:49374 user@workstation.example.net"
+      },
+      "tokenRef": {
+        "kind": "basic",
+        "env": "OPENCODE_SSH_PASSWORD",
+        "username": "opencode"
+      }
+    },
+    "tailscale": {
+      "kind": "tailscale",
+      "baseUrl": "http://100.64.0.10:49374",
+      "description": "Remote OpenCode server over Tailscale/WireGuard (default port 49374 or 4096)",
+      "tokenRef": {
+        "kind": "bearer",
+        "env": "OPENCODE_TAILSCALE_TOKEN"
+      }
+    },
+    "reverse-proxy": {
+      "kind": "reverse-proxy",
+      "baseUrl": "https://opencode.example.com",
+      "description": "Remote OpenCode server behind HTTPS reverse proxy (Caddy/nginx)",
+      "tokenRef": {
+        "kind": "bearer",
+        "file": "~/.config/opencard/reverse-proxy.token"
+      }
+    },
+    "opentunnel": {
+      "kind": "opentunnel",
+      "baseUrl": "https://example.opentunnel.xyz",
+      "description": "Remote OpenTunnel URL from `opencode pair --remote`",
+      "tokenRef": {
+        "kind": "basic",
+        "env": "OPENCODE_PASSWORD",
+        "username": "opencode"
+      }
+    }
+  }
+}
