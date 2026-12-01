@@ -1,5 +1,5 @@
 import { sanitizeDisplayText } from '../../ui/renderer.ts';
-import type { PixelCanvas } from '../canvas.ts';
+import { TEXT_CELL_WIDTH, type PixelCanvas } from '../canvas.ts';
 import { drawHintBar, drawStatusBarFrame, STATUS_TEXT_Y } from '../chrome.ts';
 import { GUI_THEME, type PasteReceived, type PasteViewState } from '../types.ts';
 
@@ -58,6 +58,14 @@ export function buildPasteReceived(
   };
 }
 
+/** Keep the end of `text` (the domain that matters) and elide the start. */
+export function truncateStart(canvas: PixelCanvas, text: string, maxWidth: number): string {
+  if (canvas.measureText(text).width <= maxWidth) return text;
+  const chars = Array.from(text);
+  const keep = Math.max(1, Math.floor((maxWidth + 1) / TEXT_CELL_WIDTH) - 1);
+  return `…${chars.slice(-keep).join('')}`;
+}
+
 function drawStatus(canvas: PixelCanvas, right: string, rightColor: number): void {
   drawStatusBarFrame(canvas);
   canvas.drawText('‹', 4, STATUS_TEXT_Y, GUI_THEME.textMuted);
@@ -104,7 +112,7 @@ function renderWaiting(paste: PasteViewState, canvas: PixelCanvas, nowMs: number
   canvas.drawText('Paste the link from `opencode pair` there.', X, 60, GUI_THEME.textDim, { maxWidth: maxW });
   canvas.drawLine(X, 75, canvas.width - X - 1, 75, GUI_THEME.borderMuted);
 
-  const spin = Math.floor(nowMs / 500) % 2 === 0 ? '◐' : '○';
+  const spin = Math.floor(nowMs / 1000) % 2 === 0 ? '◐' : '○';
   drawIconRow(canvas, 83, spin, GUI_THEME.accent, 'Waiting for a paste', GUI_THEME.text);
   if (paste.visitedBy) {
     const label = sanitizeDisplayText(`opened by ${paste.visitedBy}`);
@@ -151,7 +159,12 @@ function renderConfirm(received: PasteReceived, canvas: PixelCanvas, nowMs: numb
   if (server) {
     const note = received.linkHost ? sanitizeDisplayText(`· link said ${received.linkHost}`) : '';
     const noteW = note ? Math.min(canvas.measureText(note).width, 130) : 0;
-    const sw = canvas.drawText(server, vx, 36, GUI_THEME.text, { maxWidth: right - vx - (note ? noteW + 6 : 0) });
+    const sw = canvas.drawText(
+      truncateStart(canvas, server, right - vx - (note ? noteW + 6 : 0)),
+      vx,
+      36,
+      GUI_THEME.text,
+    );
     if (note) canvas.drawText(note, vx + sw + 6, 36, GUI_THEME.textDim, { maxWidth: 130 });
   } else {
     canvas.drawText('none yet. Press e to enter it.', vx, 36, GUI_THEME.yellow, { maxWidth: right - vx });

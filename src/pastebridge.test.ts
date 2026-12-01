@@ -44,20 +44,23 @@ test('token is 8 chars from a 32-symbol alphabet with a dash (40 bits)', () => {
   assert.ok(seen.size > 45);
 });
 
-test('address selection prefers Tailscale, then first LAN IPv4, skipping internal and link-local', () => {
+test('address selection prefers Tailscale, then first non-virtual LAN IPv4, skipping internal and link-local', () => {
   const lan = { address: '192.168.1.42', family: 'IPv4', internal: false } as never;
   const lo = { address: '127.0.0.1', family: 'IPv4', internal: true } as never;
   const ll = { address: '169.254.3.3', family: 'IPv4', internal: false } as never;
   const ts = { address: '100.84.12.7', family: 'IPv4', internal: false } as never;
-  const cgnatOutside = { address: '100.200.1.1', family: 'IPv4', internal: false } as never;
+  const dock = { address: '172.17.0.1', family: 'IPv4', internal: false } as never;
   assert.deepEqual(selectBridgeAddress({ lo: [lo], wlan0: [ll, lan], tailscale0: [ts] }), {
     address: '100.84.12.7',
     encrypted: true,
   });
-  assert.deepEqual(selectBridgeAddress({ wlan0: [cgnatOutside, lan] }), {
-    address: '100.200.1.1',
+  // CGNAT handed out by Wi-Fi (not a tunnel interface) is plain LAN, not encrypted.
+  assert.deepEqual(selectBridgeAddress({ wlan0: [ts] }), { address: '100.84.12.7', encrypted: false });
+  assert.deepEqual(selectBridgeAddress({ docker0: [dock], wlan0: [lan] }), {
+    address: '192.168.1.42',
     encrypted: false,
   });
+  assert.deepEqual(selectBridgeAddress({ docker0: [dock] }), { address: '172.17.0.1', encrypted: false });
   assert.equal(selectBridgeAddress({ lo: [lo], eth0: [ll] }), null);
 });
 
@@ -77,6 +80,8 @@ test('parses full links, scheme-less links, path prefixes and bare codes; reject
   assert.equal(parsePairingInput(`100.84.12.7:49374/auth/connect/${CODE}`)?.origin, 'http://100.84.12.7:49374');
   assert.equal(parsePairingInput(`http://localhost:4096/auth/connect/${CODE}`)?.loopback, true);
   assert.equal(parsePairingInput(`http://[::1]:4096/auth/connect/${CODE}`)?.loopback, true);
+  assert.equal(parsePairingInput(`http://[::ffff:127.0.0.1]:4096/auth/connect/${CODE}`)?.loopback, true);
+  assert.equal(parsePairingInput(`http://localhost.:4096/auth/connect/${CODE}`)?.loopback, true);
   assert.deepEqual(parsePairingInput(CODE), { code: CODE, loopback: false });
   assert.equal(parsePairingInput(''), null);
   assert.equal(parsePairingInput('short'), null);

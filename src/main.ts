@@ -2017,7 +2017,9 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       bridge = (options.startPasteBridge ?? startPasteBridge)({
         onVisit: (ip) => {
           if (pasteBridge !== bridge || pasteState?.phase !== 'waiting') return;
-          if (!visitors.includes(ip)) visitors.push(ip);
+          const seen = visitors.indexOf(ip);
+          if (seen >= 0) visitors.splice(seen, 1);
+          visitors.push(ip);
           const latest = formatPasteVisitor(visitors[visitors.length - 1]!, bridge!.host);
           const visitedBy = visitors.length > 1 ? `${latest} +${visitors.length - 1}` : latest;
           pasteState = { ...pasteState, visitedBy };
@@ -2030,6 +2032,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
             phase: 'confirm',
             received: buildPasteReceived(payload, connectState.baseUrl, Date.now()),
           };
+          pasteTicker = setInterval(render, 1000);
           render();
         },
         onClose: (reason) => {

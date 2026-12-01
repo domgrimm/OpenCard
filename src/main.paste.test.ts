@@ -81,6 +81,8 @@ test('paste flow: open, visit, receive, discard / edit / pair, and the bridge al
     assert.equal(app.getState().paste?.visitedBy, '.23');
     started[0]!.opts.onVisit?.('192.168.1.99');
     assert.equal(app.getState().paste?.visitedBy, '.99 +1');
+    started[0]!.opts.onVisit?.('192.168.1.23');
+    assert.equal(app.getState().paste?.visitedBy, '.23 +1', 'latest visitor shown');
 
     // Alt n: new address stops the old bridge.
     await app.dispatchKeyAction({ type: 'regenerate' });

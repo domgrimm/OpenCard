@@ -74,32 +74,54 @@ function isTailscaleIPv4(address: string): boolean {
   return m !== null && Number(m[1]) >= 64 && Number(m[1]) <= 127;
 }
 
-/** Prefer the Tailscale CGNAT address (encrypted), else the first non-internal LAN IPv4. */
+// CGNAT space is only trusted as WireGuard-encrypted on a Tailscale/WireGuard interface.
+const TUNNEL_IFACE_RE = /^(tailscale|utun|wg)/;
+const VIRTUAL_IFACE_RE = /^(docker|br-|virbr|veth|vmnet|vboxnet|lxc|lxd|cni|flannel|podman)/;
+
+/** Prefer the Tailscale address (encrypted), else the first non-virtual LAN IPv4. */
 export function selectBridgeAddress(
   interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]>,
 ): { address: string; encrypted: boolean } | null {
-  const candidates: string[] = [];
-  for (const list of Object.values(interfaces)) {
+  const candidates: { name: string; address: string }[] = [];
+  for (const [name, list] of Object.entries(interfaces)) {
     for (const info of list ?? []) {
       const family = info.family as string | number;
       if ((family !== 'IPv4' && family !== 4) || info.internal) continue;
       if (info.address.startsWith('169.254.')) continue;
-      candidates.push(info.address);
+      candidates.push({ name, address: info.address });
     }
   }
-  const tailscale = candidates.find(isTailscaleIPv4);
-  if (tailscale) return { address: tailscale, encrypted: true };
-  return candidates[0] ? { address: candidates[0], encrypted: false } : null;
+  const isTunnel = (c: { name: string; address: string }) =>
+    TUNNEL_IFACE_RE.test(c.name) && isTailscaleIPv4(c.address);
+  const tailscale = candidates.find(isTunnel);
+  if (tailscale) return { address: tailscale.address, encrypted: true };
+  const lan = candidates.find((c) => !VIRTUAL_IFACE_RE.test(c.name)) ?? candidates[0];
+  return lan ? { address: lan.address, encrypted: false } : null;
+}
+
+/** Whether `address` is assigned to a Tailscale/WireGuard interface. */
+function isTunnelAddress(
+  address: string,
+  interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]>,
+): boolean {
+  return Object.entries(interfaces).some(
+    ([name, list]) =>
+      TUNNEL_IFACE_RE.test(name) &&
+      isTailscaleIPv4(address) &&
+      (list ?? []).some((info) => info.address === address),
+  );
 }
 
 export function isLoopbackHost(hostname: string): boolean {
-  const h = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const h = hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
   return (
     h === 'localhost' ||
     h.endsWith('.localhost') ||
     h === '::1' ||
+    h === '::' ||
     h === '0.0.0.0' ||
-    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h) ||
+    /^::ffff:(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|7f[0-9a-f]{2}:[0-9a-f]{1,4})$/.test(h)
   );
 }
 
@@ -215,12 +237,10 @@ export function startPasteBridge(options: PasteBridgeOptions = {}): PasteBridge 
   const now = options.now ?? Date.now;
   const ttlMs = options.ttlMs ?? PASTE_BRIDGE_TTL_MS;
   const maxBad = options.maxBadRequests ?? PASTE_BRIDGE_MAX_BAD_REQUESTS;
-  let bind: { address: string; encrypted: boolean } | null;
-  if (options.bindAddress) {
-    bind = { address: options.bindAddress, encrypted: isTailscaleIPv4(options.bindAddress) };
-  } else {
-    bind = selectBridgeAddress((options.interfaces ?? os.networkInterfaces)());
-  }
+  const interfaces = (options.interfaces ?? os.networkInterfaces)();
+  const bind = options.bindAddress
+    ? { address: options.bindAddress, encrypted: isTunnelAddress(options.bindAddress, interfaces) }
+    : selectBridgeAddress(interfaces);
   if (!bind) {
     throw new Error('No network address. Join Wi-Fi or Tailscale first.');
   }
@@ -235,8 +255,9 @@ export function startPasteBridge(options: PasteBridgeOptions = {}): PasteBridge 
     if (closed) return;
     closed = true;
     clearTimeout(ttlTimer);
-    // Let the in-flight response (e.g. the "Sent" page) flush before closing sockets.
-    setTimeout(() => server.stop(true), 50);
+    // Stop listening now; give in-flight responses (the "Sent" page) a grace period before force-closing.
+    void server.stop(false);
+    setTimeout(() => void server.stop(true), 1000).unref?.();
     options.onClose?.(reason);
   };
 

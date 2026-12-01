@@ -8,6 +8,7 @@ import {
   formatPasteCodeLines,
   formatPasteVisitor,
   renderPasteView,
+  truncateStart,
 } from './paste.ts';
 
 const CODE = 'q8ZtRw3KvN7pLx2Mc9FhYa4EjB6sUk1DgT5nHr0WeQi';
@@ -41,6 +42,12 @@ test('helpers: clock, code groups with char count line, visitor shortening', () 
   assert.ok(long[2]!.endsWith('…'));
   assert.equal(formatPasteVisitor('192.168.1.23', '192.168.1.42'), '.23');
   assert.equal(formatPasteVisitor('10.0.0.5', '192.168.1.42'), '10.0.0.5');
+  const canvas = new PixelCanvas(320, 170);
+  const spoof = '100.84.12.7.attacker-controlled-subdomain.evil.example';
+  const shown = truncateStart(canvas, spoof, 134);
+  assert.ok(shown.startsWith('…') && shown.endsWith('evil.example'), 'server keeps its domain end');
+  assert.ok(canvas.measureText(shown).width <= 134);
+  assert.equal(truncateStart(canvas, '100.84.12.7:49374', 134), '100.84.12.7:49374');
 });
 
 test('loopback links keep the entered server; remote links use the link origin', () => {
