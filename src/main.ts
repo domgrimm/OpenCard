@@ -3222,12 +3222,14 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         return;
       }
     }
-    if (helpOpen) {
+    if (helpOpen && getGuiKeyContext(getState()) === 'help') {
       // Any key closes the keys overlay (and is swallowed so it can't act underneath).
       helpOpen = false;
       render();
       return;
     }
+    // A prompt that arrived over the overlay takes the key and dismisses the overlay.
+    helpOpen = false;
     if (action.type === 'help') {
       const ctx = getGuiKeyContext(getState());
       // The --display tui fallback has no keys overlay to show.

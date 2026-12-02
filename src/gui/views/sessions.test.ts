@@ -82,4 +82,9 @@ test('keys overlay sheet comes from keymap labels', () => {
   assert.equal(right[1]!.rows[0]!.tone, 'warn');
   const [sessionsLeft] = buildKeySheet('sessions');
   assert.equal(sessionsLeft[0]!.rows.find((r) => r.label === 'filter')?.key, '/');
+  const [connectLeft] = buildKeySheet('connect');
+  assert.equal(connectLeft[0]!.rows.find((r) => r.label === 'paste from device')?.key, 'Alt p');
+  assert.equal(connectLeft[0]!.rows.find((r) => r.label === 'ask server')?.key, 'Alt r');
+  const [pasteLeft] = buildKeySheet('paste');
+  assert.equal(pasteLeft[0]!.rows.find((r) => r.label === 'new address')?.key, 'Alt n');
 });

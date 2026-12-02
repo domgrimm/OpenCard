@@ -42,6 +42,7 @@ import {
   type StdoutStreamLike,
 } from './main.ts';
 import { createMemoryBackend } from './gui/backend.ts';
+import type { PasteBridgeOptions } from './pastebridge.ts';
 import { PixelCanvas } from './gui/canvas.ts';
 import {
   createDefaultProfilesConfig,
@@ -1360,6 +1361,50 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
       assert.deepEqual(saved?.tokenRef, { kind: 'bearer', file: tokenFile });
       assert.equal(saved?.kind, 'opentunnel');
 
+      await app.stop();
+      await app.done;
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('a confirmed paste pairs on step 2 and saves a new named profile, never the selected one', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencard-gui-paste-'));
+    try {
+      const profilesPath = path.join(tmpDir, 'profiles.json');
+      const devbox = { kind: 'tailscale' as const, baseUrl: 'http://10.0.0.9:4096', tokenRef: { kind: 'none' as const } };
+      saveProfiles({ ...createDefaultProfilesConfig(), defaultProfile: 'devbox', profiles: { devbox } }, { path: profilesPath });
+      const spy = createRawClientSpy({ pairToken: 'pasted-token-abc' });
+      let bridgeOpts: PasteBridgeOptions | undefined;
+      const app = makeConnectApp(tmpDir, profilesPath, spy.makeClient, {
+        startPasteBridge: (opts) => {
+          bridgeOpts = opts;
+          return {
+            url: 'http://192.168.1.42:8731/k7q2', host: '192.168.1.42', port: 8731, token: 'k7q2',
+            expiresAt: Date.now() + 180_000, encrypted: false, closed: false, stop: () => {},
+          };
+        },
+      });
+
+      await app.start();
+      await app.dispatchKeyAction({ type: 'add_item' });
+      await app.dispatchKeyAction({ type: 'paste_remote' });
+      bridgeOpts!.onReceive?.({
+        sender: '192.168.1.23', code: 'PASTE123', origin: 'http://100.84.12.7:49374',
+        host: '100.84.12.7', loopback: false,
+      });
+      await app.dispatchKeyAction({ type: 'submit' });
+      assert.deepEqual(spy.calls.serverConnect, [{ code: 'PASTE123' }]);
+      const connect = app.getState().connect;
+      assert.equal(connect.step, 3);
+      assert.equal(connect.editingName, undefined);
+      assert.ok(connect.profileName.length > 0, 'step 3 names the profile');
+
+      await app.dispatchKeyAction({ type: 'submit' });
+      await flushMicrotasks();
+      const saved = loadProfiles({ path: profilesPath }).profiles;
+      assert.deepEqual(saved.devbox, devbox);
+      assert.equal(saved[connect.profileName]?.baseUrl, 'http://100.84.12.7:49374');
       await app.stop();
       await app.done;
     } finally {

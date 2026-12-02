@@ -154,6 +154,42 @@ const SHEETS: Partial<Record<KeyContext, readonly [SheetSection, readonly SheetS
       WHEN_ASKED,
     ],
   ],
+  connect: [
+    {
+      title: 'ADD SERVER',
+      rows: [
+        { actions: ['submit'], prefer: ['Enter'], label: 'next / pair' },
+        { actions: ['cycle_option'], prefer: ['Tab'], label: 'next field' },
+        { actions: ['paste_remote'], prefer: ['Alt+p'], label: 'paste from device' },
+        { actions: ['request_pair_code'], prefer: ['Alt+r'], label: 'ask server' },
+        { actions: ['back'], prefer: ['Esc'], label: 'back' },
+      ],
+    },
+    [
+      {
+        title: 'GO TO',
+        rows: [{ actions: ['quit'], prefer: ['Alt+q'], label: 'quit' }],
+      },
+    ],
+  ],
+  paste: [
+    {
+      title: 'PASTE',
+      rows: [
+        { actions: ['submit'], prefer: ['Enter'], label: 'pair' },
+        { actions: ['edit_item'], prefer: ['e'], label: 'edit first' },
+        { actions: ['reject'], prefer: ['n'], label: 'discard' },
+        { actions: ['regenerate'], prefer: ['Alt+n'], label: 'new address' },
+        { actions: ['back'], prefer: ['Esc'], label: 'cancel' },
+      ],
+    },
+    [
+      {
+        title: 'GO TO',
+        rows: [{ actions: ['quit'], prefer: ['Alt+q'], label: 'quit' }],
+      },
+    ],
+  ],
   servers: [
     {
       title: 'SERVERS',
@@ -176,6 +212,7 @@ const SHEETS: Partial<Record<KeyContext, readonly [SheetSection, readonly SheetS
 
 /** The context the overlay describes: the screen under it. */
 export function helpContextFor(state: GuiState): KeyContext {
+  if (state.paste) return 'paste';
   switch (state.activeView) {
     case 'sessions':
       return 'sessions';
