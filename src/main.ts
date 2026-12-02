@@ -68,7 +68,7 @@ import {
   normalizeServerUrl,
 } from './gui/views/connect.ts';
 import { applyServersKeyAction, formatServerDetails } from './gui/views/servers.ts';
-import { PROJECTS_VISIBLE_ROWS, projectDisplayName } from './gui/views/projects.ts';
+import { PROJECTS_VISIBLE_ROWS, groupProjectsByFolder } from './gui/views/projects.ts';
 import { PICKER_VISIBLE_ROWS } from './gui/views/chat.ts';
 import {
   SESSIONS_VISIBLE_ROWS,
@@ -1872,15 +1872,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     try {
       const list = await targetClient.project.list();
       if (stopped || activeClient !== targetClient) return;
-      const items = [...list]
-        .filter((p) => !p.time.archived)
-        .sort((a, b) => (b.time.active ?? 0) - (a.time.active ?? 0))
-        .map((p): ProjectListItem => ({
-          id: p.id,
-          name: projectDisplayName(p),
-          directory: p.canonical,
-          activeAt: p.time.active,
-        }));
+      const items = groupProjectsByFolder(list);
       const waiting = await Promise.all(
         items.slice(0, PROJECTS_PENDING_CHECKED).map(async (p) => {
           const [perms, forms] = await listPendingAt(targetClient, p.directory);
@@ -1895,7 +1887,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       projectsData = items.map((p) => (counts.has(p.id) ? { ...p, waiting: counts.get(p.id) } : p));
       projectsError = undefined;
       if (currentProject) {
-        const idx = projectsData.findIndex((p) => p.id === currentProject!.id);
+        const idx = projectsData.findIndex((p) => p.directory === currentProject!.directory);
         if (idx >= 0) projectSelectedIndex = idx;
       }
       projectSelectedIndex = Math.min(projectSelectedIndex, projectsData.length);
@@ -2724,17 +2716,31 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     }
   }
 
+  /** A folder's sessions across all its project records, newest first. */
+  async function listSessionsFor(
+    targetClient: OpenCardClient,
+    project: ProjectListItem | undefined,
+  ): Promise<SessionInfo[]> {
+    if (!project) return [...(await targetClient.session.list()).data];
+    const pages = await Promise.all(project.ids.map((id) => targetClient.session.list({ project: id })));
+    const seen = new Set<string>();
+    return pages
+      .flatMap((page) => page.data)
+      .filter((s) => !seen.has(s.id) && Boolean(seen.add(s.id)))
+      .sort((a, b) => (b.time.updated ?? 0) - (a.time.updated ?? 0));
+  }
+
   async function refreshSessionsList(): Promise<void> {
     const currentClient = activeClient;
     if (!currentClient) return;
     const project = currentProject;
     try {
-      const [res] = await Promise.all([
-        currentClient.session.list(project ? { project: project.id } : undefined),
+      const [sessions] = await Promise.all([
+        listSessionsFor(currentClient, project),
         refreshPendingIndex(currentClient),
       ]);
       if (stopped || activeClient !== currentClient || currentProject !== project) return;
-      sessionsData = [...res.data];
+      sessionsData = sessions;
       sessionsError = undefined;
       if (activeSessionId && sessionsData.some((s) => s.id === activeSessionId)) {
         sessionSelectedId = activeSessionId;

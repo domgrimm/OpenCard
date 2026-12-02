@@ -19,6 +19,41 @@ function oneLine(text: string): string {
   return sanitizeDisplayText(text).replace(/\s*\n+\s*/g, ' ');
 }
 
+interface ProjectRecord {
+  readonly id: string;
+  readonly name?: string;
+  readonly canonical: string;
+  readonly time: { readonly active?: number; readonly archived?: number };
+}
+
+/**
+ * One row per folder, most recently active first. OpenCode can hold several
+ * project records for one folder (before `git init`, after the root commit
+ * changes); each keeps its own sessions, so the row remembers every id.
+ */
+export function groupProjectsByFolder(list: readonly ProjectRecord[]): ProjectListItem[] {
+  const byFolder = new Map<string, ProjectRecord[]>();
+  for (const p of list) {
+    if (p.time.archived) continue;
+    const group = byFolder.get(p.canonical);
+    if (group) group.push(p);
+    else byFolder.set(p.canonical, [p]);
+  }
+  const rows = [...byFolder.values()].map((group): ProjectListItem => {
+    const sorted = [...group].sort((a, b) => (b.time.active ?? 0) - (a.time.active ?? 0));
+    const newest = sorted[0]!;
+    const named = sorted.find((p) => p.name?.trim());
+    return {
+      id: newest.id,
+      ids: sorted.map((p) => p.id),
+      name: projectDisplayName(named ?? newest),
+      directory: newest.canonical,
+      activeAt: newest.time.active,
+    };
+  });
+  return rows.sort((a, b) => (b.activeAt ?? 0) - (a.activeAt ?? 0));
+}
+
 /** Display name: the project's own name, else the last folder of its path. */
 export function projectDisplayName(project: { name?: string; canonical: string }): string {
   const named = project.name?.trim();

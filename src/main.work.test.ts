@@ -73,6 +73,8 @@ function harness(initialView: 'sessions' | 'projects' = 'sessions', dir: string 
     session: {
       list: async (input?: { project?: string }) => {
         calls.sessionLists.push(input);
+        // An older project record for /work still owns a session (see groupProjectsByFolder).
+        if (input?.project === 'p-old') return { data: [{ ...session('s4', 'Before git init'), projectID: 'p-old' }], cursor: {} };
         return { data: input?.project ? sessions.filter((s) => s.projectID === input.project) : sessions, cursor: {} };
       },
       create: async (input: unknown) => {
@@ -99,6 +101,7 @@ function harness(initialView: 'sessions' | 'projects' = 'sessions', dir: string 
       list: async () => [
         { id: 'old', canonical: '/srv/old', time: { created: 1, updated: 1, active: 10 }, sandboxes: [] },
         { id: 'p', name: 'Work', canonical: '/work', time: { created: 1, updated: 1, active: 50 }, sandboxes: [] },
+        { id: 'p-old', canonical: '/work', time: { created: 1, updated: 1, active: 20 }, sandboxes: [] },
         { id: 'gone', canonical: '/srv/gone', time: { created: 1, updated: 1, active: 99, archived: 5 }, sandboxes: [] },
       ],
     },
@@ -294,7 +297,12 @@ describe('work screens: sessions, chat, picker, help handlers', () => {
 
     await app.dispatchKeyAction({ type: 'submit' });
     assert.equal(app.getState().view, 'sessions');
-    assert.deepEqual(calls.sessionLists.at(-1), { project: 'p' });
+    assert.deepEqual(calls.sessionLists.slice(-2), [{ project: 'p' }, { project: 'p-old' }], 'every record for the folder');
+    assert.deepEqual(
+      app.getState().sessions.items.map((i) => i.session.id).sort(),
+      ['s1', 's2', 's3', 's4'],
+      'sessions from both records, once each',
+    );
     assert.equal(app.getState().sessions.directory, 'Work');
     assert.equal(calls.pendingAt.at(-1), '/work');
 

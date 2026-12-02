@@ -124,9 +124,9 @@ const shots: Record<string, GuiState> = {
     activeView: 'projects',
     projects: {
       items: [
-        { id: 'proj-fw', name: 'cardputer-fw', directory: '/home/dev/cardputer-fw', activeAt: NOW - 3 * MIN, waiting: 1 },
-        { id: 'proj-web', name: 'web-dashboard', directory: '/home/dev/web-dashboard', activeAt: NOW - 2 * 60 * MIN, waiting: 0 },
-        { id: 'proj-gb', name: 'garden-bot', directory: '/home/dev/side/garden-bot', activeAt: NOW - 3 * 24 * 60 * MIN, waiting: 0 },
+        { id: 'proj-fw', ids: ['proj-fw'], name: 'cardputer-fw', directory: '/home/dev/cardputer-fw', activeAt: NOW - 3 * MIN, waiting: 1 },
+        { id: 'proj-web', ids: ['proj-web'], name: 'web-dashboard', directory: '/home/dev/web-dashboard', activeAt: NOW - 2 * 60 * MIN, waiting: 0 },
+        { id: 'proj-gb', ids: ['proj-gb'], name: 'garden-bot', directory: '/home/dev/side/garden-bot', activeAt: NOW - 3 * 24 * 60 * MIN, waiting: 0 },
       ],
       selectedIndex: 0,
       scrollOffset: 0,

@@ -4,6 +4,7 @@ import type { SessionInfo } from '@opencode/client';
 import { createDefaultGuiState, getGuiKeyContext, renderGuiFrame } from '../renderer.ts';
 import { GUI_THEME } from '../types.ts';
 import { buildKeySheet, formatKeycapLabel } from './help.ts';
+import { groupProjectsByFolder } from './projects.ts';
 import {
   compactDirectory,
   orderSessionItems,
@@ -87,4 +88,19 @@ test('keys overlay sheet comes from keymap labels', () => {
   assert.equal(connectLeft[0]!.rows.find((r) => r.label === 'ask server')?.key, 'Alt r');
   const [pasteLeft] = buildKeySheet('paste');
   assert.equal(pasteLeft[0]!.rows.find((r) => r.label === 'new address')?.key, 'Alt n');
+});
+
+test('projects group by folder: one row per folder, every record id kept, newest first', () => {
+  const t = (active: number, archived?: number) => ({ created: 1, updated: 1, active, ...(archived ? { archived } : {}) });
+  const rows = groupProjectsByFolder([
+    { id: 'git-new', canonical: '/home/me/dev/OpenCard', time: t(300) },
+    { id: 'rplay', canonical: '/home/me/dev/RPlay', time: t(200) },
+    { id: 'git-old', canonical: '/home/me/dev/OpenCard', time: t(250) },
+    { id: 'pre-git', name: 'OpenCard app', canonical: '/home/me/dev/OpenCard', time: t(100) },
+    { id: 'gone', canonical: '/home/me/dev/Gone', time: t(999, 5) },
+  ]);
+  assert.deepEqual(rows.map((r) => [r.name, r.id, r.ids, r.activeAt]), [
+    ['OpenCard app', 'git-new', ['git-new', 'git-old', 'pre-git'], 300],
+    ['RPlay', 'rplay', ['rplay'], 200],
+  ]);
 });

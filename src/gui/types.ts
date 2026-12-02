@@ -82,6 +82,8 @@ export type GuiView = 'servers' | 'connect' | 'projects' | 'sessions' | 'chat';
 /** One row on the Projects screen (src/gui/views/projects.ts). */
 export interface ProjectListItem {
   readonly id: string;
+  /** Every project record for this folder (OpenCode keeps old ones when a repo's ID changes). */
+  readonly ids: readonly string[];
   readonly name: string;
   /** Project folder on the server. */
   readonly directory: string;
