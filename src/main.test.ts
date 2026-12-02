@@ -156,6 +156,7 @@ class MockSessionSync {
         this.listeners.delete(listener);
       };
     },
+    retryNow: () => {},
   };
 
   emitState(patch: Partial<SessionSyncState>, event?: OpenCodeEvent): void {

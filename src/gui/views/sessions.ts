@@ -1,16 +1,79 @@
 import { sanitizeDisplayText } from '../../ui/renderer.ts';
 import type { ConnectionState, SessionListItem } from '../../ui/types.ts';
+import { compactModelLabel } from '../../ui/views/chat.ts';
 import {
   computeListScrollOffset,
   formatCompactTimestamp,
 } from '../../ui/views/sessions.ts';
+import type { PixelCanvas } from '../canvas.ts';
 import {
-  drawButtonChip,
-  drawPixelScrollbar,
-  type PixelCanvas,
-} from '../canvas.ts';
+  drawHintBar,
+  drawSelectedRow,
+  drawStatusBarFrame,
+  STATUS_TEXT_Y,
+  type KeyHint,
+} from '../chrome.ts';
 import { getSpinnerIconName } from '../font.ts';
-import { GUI_THEME, type GuiState } from '../types.ts';
+import { GUI_LAYOUT, GUI_THEME, type GuiState } from '../types.ts';
+import { keycapFor } from './help.ts';
+
+const HEADER_H = 15;
+export const SESSION_ROW_H = 22;
+/** Rows that fit between the header line and the hint bar (5 at 320x170). */
+export const SESSIONS_VISIBLE_ROWS = Math.floor(
+  (170 - GUI_LAYOUT.statusBarH - HEADER_H - GUI_LAYOUT.hintBarH) / SESSION_ROW_H,
+);
+
+function oneLine(text: string): string {
+  return sanitizeDisplayText(text).replace(/\s*\n+\s*/g, ' ');
+}
+
+export function sessionTitle(item: SessionListItem): string {
+  const s = item.session;
+  return oneLine(s.title?.trim() || s.subpath?.trim() || s.id);
+}
+
+function isWaiting(item: SessionListItem): boolean {
+  return (item.pendingPermissions ?? 0) > 0 || item.pendingKind !== undefined;
+}
+
+/**
+ * Sessions waiting on you first (stable otherwise), then a case-insensitive
+ * title filter; returns the list the view and key handlers index into.
+ */
+export function orderSessionItems(
+  items: readonly SessionListItem[],
+  filter = '',
+): SessionListItem[] {
+  const query = filter.trim().toLowerCase();
+  const waiting: SessionListItem[] = [];
+  const rest: SessionListItem[] = [];
+  for (const item of items) {
+    if (query && !sessionTitle(item).toLowerCase().includes(query)) continue;
+    (isWaiting(item) ? waiting : rest).push(item);
+  }
+  return [...waiting, ...rest];
+}
+
+/** State line under the title: amber waiting, green running, dim idle. */
+export function sessionStateLine(item: SessionListItem): { text: string; color: number } {
+  if (isWaiting(item)) {
+    const label = item.pendingLabel ? oneLine(item.pendingLabel) : '';
+    const what =
+      item.pendingKind === 'form'
+        ? `answer ${label || 'question'}`
+        : `approve ${label || 'tool'}`;
+    return { text: `▲ waiting on you · ${what}`, color: GUI_THEME.yellow };
+  }
+  if (item.running) {
+    const detail = item.runningDetail ? ` · ${oneLine(item.runningDetail)}` : '';
+    return { text: `● running${detail}`, color: GUI_THEME.green };
+  }
+  const count = item.messageCount;
+  const suffix =
+    count !== undefined ? ` · ${count} message${count === 1 ? '' : 's'}` : '';
+  return { text: `idle${suffix}`, color: GUI_THEME.textDim };
+}
 
 function connectionDotColor(connection: ConnectionState): number {
   switch (connection) {
@@ -26,100 +89,99 @@ function connectionDotColor(connection: ConnectionState): number {
   }
 }
 
-function drawSessionCard(
+/** Shorten an absolute path under $HOME to `~/...` and keep the tail if long. */
+export function compactDirectory(dir: string, homeDir?: string): string {
+  let out = oneLine(dir);
+  if (homeDir && (out === homeDir || out.startsWith(`${homeDir}/`))) {
+    out = `~${out.slice(homeDir.length)}`;
+  }
+  return out;
+}
+
+function drawSessionRow(
   canvas: PixelCanvas,
   item: SessionListItem,
   index: number,
   selected: boolean,
-  x: number,
   y: number,
-  w: number,
-  h: number,
+  rightX: number,
   nowMs: number,
 ): void {
-  const fill = selected ? GUI_THEME.bgSelected : GUI_THEME.bgElevated;
-  const border =
-    (item.pendingPermissions ?? 0) > 0
-      ? GUI_THEME.yellow
-      : selected
-        ? GUI_THEME.borderFocus
-        : GUI_THEME.border;
-
-  canvas.fillRoundedRect(x, y, w, h, 3, fill);
-  canvas.strokeRoundedRect(x, y, w, h, 3, border);
-
   if (selected) {
-    canvas.fillRect(x + 1, y + 3, 2, h - 6, GUI_THEME.accent);
+    drawSelectedRow(canvas, 0, y, rightX + 6, SESSION_ROW_H);
   }
+  const titleY = y + 2;
+  const stateY = titleY + 10;
+  const num = index < 9 ? String(index + 1) : ' ';
+  canvas.drawText(num, 6, titleY, selected ? GUI_THEME.accent : GUI_THEME.textDim);
 
-  let curX = x + 6;
-  const topY = y + 5;
-
-  const numText = index < 9 ? `${index + 1}.` : '· ';
-  canvas.drawText(
-    numText,
-    curX,
-    topY,
-    selected ? GUI_THEME.accent : GUI_THEME.textMuted,
-  );
-  curX += canvas.measureText(numText).advanceWidth;
-
-  // Status/active badge pill
-  if ((item.pendingPermissions ?? 0) > 0) {
-    const badgeW = 30;
-    canvas.fillRoundedRect(curX, topY - 1, badgeW, 9, 2, GUI_THEME.yellowBg);
-    canvas.strokeRoundedRect(curX, topY - 1, badgeW, 9, 2, GUI_THEME.yellow);
-    canvas.drawText('PERM', curX + 3, topY, GUI_THEME.yellow);
-    curX += badgeW + 4;
-  } else if (item.running) {
-    const badgeW = 24;
-    canvas.fillRoundedRect(curX, topY - 1, badgeW, 9, 2, GUI_THEME.greenBg);
-    canvas.strokeRoundedRect(curX, topY - 1, badgeW, 9, 2, GUI_THEME.green);
-    canvas.drawText('RUN', curX + 3, topY, GUI_THEME.green);
-    curX += badgeW + 4;
-  } else if (item.active) {
-    const badgeW = 24;
-    canvas.fillRoundedRect(curX, topY - 1, badgeW, 9, 2, GUI_THEME.accentDark);
-    canvas.drawText('ACT', curX + 3, topY, GUI_THEME.text);
-    curX += badgeW + 4;
-  }
-
+  const textX = 17;
   const ts = formatCompactTimestamp(
     item.session.time.updated || item.session.time.created,
     nowMs,
   );
-  const tsW = ts ? canvas.measureText(ts).width + 6 : 0;
+  const tsW = ts ? canvas.measureText(ts).width : 0;
   if (ts) {
-    canvas.drawText(ts, x + w - tsW + 1, topY, GUI_THEME.textMuted);
+    canvas.drawText(
+      ts,
+      rightX - tsW,
+      titleY,
+      selected ? GUI_THEME.textMuted : GUI_THEME.textDim,
+    );
   }
+  canvas.drawText(sessionTitle(item), textX, titleY, GUI_THEME.text, {
+    maxWidth: Math.max(12, rightX - tsW - 6 - textX),
+  });
 
-  const titleMaxW = Math.max(24, x + w - tsW - curX - 3);
-  const title = sanitizeDisplayText(
-    item.session.title?.trim() ||
-      item.session.subpath?.trim() ||
-      item.session.id,
-  ).replace(/\n+/g, ' ');
-  canvas.drawText(title, curX, topY, GUI_THEME.text, { maxWidth: titleMaxW });
-
-  // Second row: directory / subpath + pending perm count
-  const bottomY = y + 17;
-  const dirText = sanitizeDisplayText(
-    item.session.location?.directory || item.session.subpath || item.session.id,
-  ).replace(/\n+/g, ' ');
-  const permNote =
-    (item.pendingPermissions ?? 0) > 0
-      ? `!${item.pendingPermissions} req`
-      : '';
-  const permW = permNote ? canvas.measureText(permNote).width + 6 : 0;
-  if (permNote) {
-    canvas.drawText(permNote, x + w - permW + 1, bottomY, GUI_THEME.yellow);
-  }
-  canvas.drawText(dirText, x + 6, bottomY, GUI_THEME.textDim, {
-    maxWidth: Math.max(24, w - 12 - permW),
+  const state = sessionStateLine(item);
+  canvas.drawText(state.text, textX, stateY, state.color, {
+    maxWidth: rightX - textX,
   });
 }
 
-/** Render the 320x170 scrollable Sessions view with header buttons and scrollbar. */
+function drawHeaderLine(state: GuiState, canvas: PixelCanvas, y: number, shown: number): void {
+  const sessions = state.sessions;
+  const w = canvas.width;
+  const textY = y + 4;
+  const total = sessions.totalCount ?? sessions.items.length;
+  const filter = sessions.filter ?? '';
+
+  if (sessions.filtering || filter.length > 0) {
+    const count = `${shown} of ${total}`;
+    const countW = canvas.measureText(count).width;
+    canvas.drawText(count, w - 6 - countW, textY, GUI_THEME.textDim);
+    canvas.drawText('/', 6, textY, GUI_THEME.accent);
+    const maxW = w - 6 - countW - 8 - 16;
+    const shownText = canvas.truncateTextToWidth(oneLine(filter), maxW);
+    canvas.drawText(
+      shownText,
+      16,
+      textY,
+      sessions.filtering ? GUI_THEME.text : GUI_THEME.textMuted,
+    );
+    if (sessions.filtering) {
+      const cx = 16 + canvas.measureText(shownText).advanceWidth;
+      canvas.fillRect(cx, textY - 1, 6, 9, GUI_THEME.accent);
+    }
+    return;
+  }
+
+  const count = `${total} session${total === 1 ? '' : 's'}`;
+  const countW = canvas.measureText(count).width;
+  canvas.drawText(count, w - 6 - countW, textY, GUI_THEME.textDim);
+  if (sessions.directory) {
+    canvas.drawText(oneLine(sessions.directory), 6, textY, GUI_THEME.textMuted, {
+      maxWidth: w - 6 - countW - 8 - 6,
+    });
+  }
+}
+
+function switchServerKey(): string {
+  // Bare `g` wins if a future keymap binds it in sessions; else the Alt chord.
+  return keycapFor('switch_server', 'sessions', ['g', 'Alt+g'], 'Alt g');
+}
+
+/** Render the Sessions screen: status bar, header line, two-line rows, hint bar. */
 export function renderSessionsView(
   state: GuiState,
   canvas: PixelCanvas,
@@ -131,150 +193,101 @@ export function renderSessionsView(
 
   canvas.clear(GUI_THEME.bg);
 
-  // Header bar (y = 0..19)
-  canvas.fillRect(0, 0, w, 19, GUI_THEME.bgHeader);
-  canvas.drawLine(0, 19, w - 1, 19, GUI_THEME.border);
-
-  canvas.drawIcon('dot', 6, 7, connectionDotColor(state.connection));
-  const profileLabel = sanitizeDisplayText(
-    sessions.profileName || state.profileName || 'local',
-  );
-  canvas.drawText(profileLabel, 15, 6, GUI_THEME.text, {
-    maxWidth: Math.max(30, w - 126),
+  // Status bar: dot · profile ............ model · agent
+  const bodyTop = drawStatusBarFrame(canvas);
+  canvas.drawIcon('dot', 4, 4, connectionDotColor(state.connection));
+  const profile = oneLine(sessions.profileName || state.profileName || 'local');
+  const right = [
+    sessions.modelLabel ? compactModelLabel(sessions.modelLabel) : '',
+    sessions.agentLabel ? oneLine(sessions.agentLabel) : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const rightW = right ? canvas.measureText(right).width : 0;
+  const profileW = canvas.drawText(profile, 14, STATUS_TEXT_Y, GUI_THEME.text, {
+    maxWidth: Math.max(30, w - 14 - 4 - (rightW ? rightW + 10 : 0)),
   });
+  if (right) {
+    const fitted = canvas.truncateTextToWidth(right, Math.max(0, w - 4 - (14 + profileW + 10)));
+    const fittedW = canvas.measureText(fitted).width;
+    canvas.drawText(fitted, w - 4 - fittedW, STATUS_TEXT_Y, GUI_THEME.textMuted);
+  }
 
-  drawButtonChip(
-    canvas,
-    { x: w - 104, y: 2, w: 50, h: 15 },
-    'Server',
-    {
-      fillColor: GUI_THEME.bgElevated,
-      borderColor: GUI_THEME.border,
-      textColor: GUI_THEME.textMuted,
-    },
+  const listTop = bodyTop + HEADER_H;
+  const hintTop = h - GUI_LAYOUT.hintBarH;
+  const visibleRows = Math.max(
+    1,
+    Math.floor((hintTop - listTop) / SESSION_ROW_H),
   );
-  drawButtonChip(
-    canvas,
-    { x: w - 50, y: 2, w: 46, h: 15 },
-    '+ New',
-    {
-      fillColor: GUI_THEME.accentDark,
-      borderColor: GUI_THEME.accent,
-      textColor: GUI_THEME.text,
-    },
-  );
-
-  // Body (y = 22..155)
-  const bodyTop = 22;
-  const bodyBottom = h - 14;
-  const bodyH = Math.max(16, bodyBottom - bodyTop);
-  const cardH = 30;
-  const cardGap = 3;
-  const visibleCards = Math.max(1, Math.floor((bodyH + cardGap) / (cardH + cardGap)));
+  drawHeaderLine(state, canvas, bodyTop, sessions.items.length);
 
   if (sessions.loading) {
     canvas.drawIcon(
       getSpinnerIconName(state.spinnerTick ?? 0),
-      18,
-      bodyTop + 14,
+      6,
+      listTop + 3,
       GUI_THEME.accent,
     );
-    canvas.drawText('Loading sessions...', 30, bodyTop + 14, GUI_THEME.textMuted);
+    canvas.drawText('loading sessions…', 17, listTop + 2, GUI_THEME.textMuted);
   } else if (sessions.error) {
-    canvas.fillRoundedRect(6, bodyTop + 4, w - 12, 42, 3, GUI_THEME.redBg);
-    canvas.strokeRoundedRect(6, bodyTop + 4, w - 12, 42, 3, GUI_THEME.red);
-    canvas.drawIcon('cross', 12, bodyTop + 11, GUI_THEME.red);
-    const wrapped = canvas.wrapTextToWidth(
-      sanitizeDisplayText(sessions.error),
-      w - 34,
-    );
-    canvas.drawText(wrapped[0] ?? 'Error', 24, bodyTop + 10, GUI_THEME.text, {
-      maxWidth: w - 34,
+    const lines = canvas.wrapTextToWidth(oneLine(sessions.error), w - 12).slice(0, 3);
+    lines.forEach((line, i) => {
+      canvas.drawText(line, 6, listTop + 2 + i * GUI_LAYOUT.lineStep, GUI_THEME.red);
     });
-    if (wrapped[1]) {
-      canvas.drawText(wrapped[1], 24, bodyTop + 20, GUI_THEME.textMuted, {
-        maxWidth: w - 34,
+  } else if (sessions.items.length === 0) {
+    const msg = (sessions.filter ?? '').length > 0
+      ? 'no session title matches'
+      : 'no sessions yet · n starts one';
+    canvas.drawText(msg, 6, listTop + 2, GUI_THEME.textDim);
+    if (state.connectionError) {
+      canvas.drawText(oneLine(state.connectionError), 6, listTop + 12, GUI_THEME.red, {
+        maxWidth: w - 12,
       });
     }
-    canvas.drawText(
-      'Press n for new session or s for Server',
-      12,
-      bodyTop + 33,
-      GUI_THEME.textDim,
-    );
-  } else if (sessions.items.length === 0) {
-    canvas.fillRoundedRect(6, bodyTop + 4, w - 12, 36, 3, GUI_THEME.bgSelected);
-    canvas.strokeRoundedRect(6, bodyTop + 4, w - 12, 36, 3, GUI_THEME.borderFocus);
-    canvas.drawIcon('plus', 14, bodyTop + 13, GUI_THEME.accent);
-    canvas.drawText(
-      'Create New Session (press n)',
-      26,
-      bodyTop + 13,
-      GUI_THEME.text,
-    );
-    if (state.connectionError) {
-      canvas.drawText(
-        sanitizeDisplayText(state.connectionError),
-        10,
-        bodyTop + 46,
-        GUI_THEME.red,
-        { maxWidth: w - 20 },
-      );
-    }
   } else {
-    const selected = Math.max(
-      0,
-      Math.min(sessions.selectedIndex, sessions.items.length - 1),
-    );
+    const count = sessions.items.length;
+    const selected = Math.max(0, Math.min(sessions.selectedIndex, count - 1));
     const offset = computeListScrollOffset(
       selected,
       sessions.scrollOffset,
-      sessions.items.length,
-      visibleCards,
+      count,
+      visibleRows,
     );
-    const needsScrollbar = sessions.items.length > visibleCards;
-    const cardW = needsScrollbar ? w - 14 : w - 8;
-
-    const end = Math.min(sessions.items.length, offset + visibleCards);
+    const overflow = count > visibleRows;
+    const rightX = w - (overflow ? 9 : 6);
+    const end = Math.min(count, offset + visibleRows);
     for (let i = offset; i < end; i++) {
       const item = sessions.items[i];
       if (!item) continue;
-      const slot = i - offset;
-      const cardY = bodyTop + slot * (cardH + cardGap);
-      drawSessionCard(
-        canvas,
-        item,
-        i,
-        i === selected,
-        4,
-        cardY,
-        cardW,
-        cardH,
-        nowMs,
-      );
+      const y = listTop + (i - offset) * SESSION_ROW_H;
+      drawSessionRow(canvas, item, i, i === selected, y, rightX, nowMs);
     }
-
-    drawPixelScrollbar(
-      canvas,
-      w - 6,
-      bodyTop,
-      visibleCards * (cardH + cardGap) - cardGap,
-      sessions.items.length,
-      visibleCards,
-      offset,
-      GUI_THEME.scrollbarTrack,
-      GUI_THEME.accent,
-    );
+    if (overflow) {
+      const trackH = visibleRows * SESSION_ROW_H;
+      canvas.fillRect(w - 3, listTop, 2, trackH, GUI_THEME.scrollbarTrack);
+      const thumbH = Math.max(6, Math.round((visibleRows / count) * trackH));
+      const maxOff = Math.max(1, count - visibleRows);
+      const thumbY = listTop + Math.round((offset / maxOff) * (trackH - thumbH));
+      canvas.fillRect(w - 3, thumbY, 2, thumbH, GUI_THEME.scrollbarThumb);
+    }
   }
 
-  // Footer bar (y = h - 13 .. h - 1)
-  canvas.fillRect(0, h - 13, w, 13, GUI_THEME.bgHeader);
-  canvas.drawLine(0, h - 13, w - 1, h - 13, GUI_THEME.borderMuted);
-  canvas.drawText(
-    'jk/UpDn:nav  Enter:open  n:new  s:server  q:quit',
-    5,
-    h - 10,
-    GUI_THEME.textMuted,
-    { maxWidth: w - 10 },
-  );
+  if (sessions.filtering) {
+    drawHintBar(
+      canvas,
+      [
+        { key: '⏎', label: 'open' },
+        { key: '↑↓', label: 'move' },
+      ],
+      { key: 'Esc', label: 'done' },
+    );
+    return;
+  }
+  const hints: KeyHint[] = [
+    { key: '⏎', label: 'open' },
+    { key: 'n', label: 'new' },
+    { key: '/', label: 'filter' },
+    { key: switchServerKey(), label: 'server' },
+  ];
+  drawHintBar(canvas, hints, { key: '?', label: 'keys' });
 }

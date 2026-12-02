@@ -68,6 +68,14 @@ export interface SessionListItem {
   readonly active?: boolean;
   readonly running?: boolean;
   readonly pendingPermissions?: number;
+  /** What the session waits on: a permission (tool name) or a form question. */
+  readonly pendingKind?: 'permission' | 'form';
+  /** Tool/action awaiting approval, or the form title. */
+  readonly pendingLabel?: string;
+  /** Running tool summary (e.g. `edit src/client.ts`). */
+  readonly runningDetail?: string;
+  /** Known message count (only for sessions whose history is loaded). */
+  readonly messageCount?: number;
 }
 
 export interface SessionsViewState {
@@ -78,6 +86,16 @@ export interface SessionsViewState {
   readonly scrollOffset: number;
   readonly loading?: boolean;
   readonly error?: string;
+  /** Working directory shown in the header line. */
+  readonly directory?: string;
+  /** Active title filter text (items are already filtered). */
+  readonly filter?: string;
+  /** True while `/` filter input has focus. */
+  readonly filtering?: boolean;
+  /** Session count before filtering. */
+  readonly totalCount?: number;
+  readonly modelLabel?: string;
+  readonly agentLabel?: string;
 }
 
 export type PickerKind = 'model' | 'agent';
@@ -96,6 +114,10 @@ export interface PickerState {
   readonly items: readonly PickerItem[];
   readonly selectedIndex: number;
   readonly scrollOffset: number;
+  /** Typed filter text (items are already filtered). */
+  readonly filter?: string;
+  /** Item count before filtering. */
+  readonly totalCount?: number;
 }
 
 export type PermissionDecision = 'once' | 'always' | 'reject';
@@ -136,6 +158,14 @@ export interface ChatViewState {
   readonly agentLabel?: string;
   readonly tokens?: TokenUsageInfo;
   readonly notice?: string;
+  /** Epoch ms when the current run went busy (drives the RUN m:ss chip). */
+  readonly runStartedAt?: number;
+  /** Expand reasoning parts instead of folding them to one line. */
+  readonly showThinking?: boolean;
+  /** Stream reconnect attempt count (0 = first connect). */
+  readonly reconnectAttempt?: number;
+  /** Epoch ms when the next reconnect attempt fires. */
+  readonly nextRetryAt?: number;
 }
 
 export interface UiState {

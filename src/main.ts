@@ -61,6 +61,12 @@ import {
   normalizeServerUrl,
 } from './gui/views/connect.ts';
 import { applyServersKeyAction, formatServerDetails } from './gui/views/servers.ts';
+import { PICKER_VISIBLE_ROWS } from './gui/views/chat.ts';
+import {
+  SESSIONS_VISIBLE_ROWS,
+  compactDirectory,
+  orderSessionItems,
+} from './gui/views/sessions.ts';
 import {
   DEFAULT_ESC_TIMEOUT_MS,
   KeyParser,
@@ -915,9 +921,26 @@ export function mapSessionSyncToChatState(
     readonly defaultModel?: ModelInfo | null;
     readonly overrideModelLabel?: string;
     readonly overrideAgentLabel?: string;
+    readonly nowMs?: number;
   },
 ): ChatViewState {
   const isBusy = syncState.status.type === 'busy';
+  const inRun = isBusy || syncState.status.type === 'retry';
+  const busyAt = context?.session?.time.busy;
+  const idleAt = context?.session?.time.idle;
+  // Server's busy stamp (s or ms) only counts while the listed session was still running.
+  const serverRunStart =
+    busyAt !== undefined && (idleAt === undefined || busyAt > idleAt)
+      ? busyAt < 1e12
+        ? busyAt * 1000
+        : busyAt
+      : undefined;
+  const runStartedAt = inRun
+    ? (prevChat.status.type !== 'idle' ? prevChat.runStartedAt : undefined) ??
+      serverRunStart ??
+      context?.nowMs ??
+      Date.now()
+    : undefined;
   let lastAssistantIndex = -1;
   for (let i = syncState.messages.length - 1; i >= 0; i--) {
     if (syncState.messages[i]?.type === 'assistant') {
@@ -975,6 +998,12 @@ export function mapSessionSyncToChatState(
     ...(agentLabel !== undefined ? { agentLabel } : {}),
     ...(tokens !== undefined ? { tokens } : {}),
     ...(prevChat.notice !== undefined ? { notice: prevChat.notice } : {}),
+    ...(runStartedAt !== undefined ? { runStartedAt } : {}),
+    ...(prevChat.showThinking ? { showThinking: true } : {}),
+    ...(syncState.reconnectAttempt > 0
+      ? { reconnectAttempt: syncState.reconnectAttempt }
+      : {}),
+    ...(syncState.nextRetryAt !== undefined ? { nextRetryAt: syncState.nextRetryAt } : {}),
   };
 }
 
@@ -1347,8 +1376,18 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   };
 
   let pickerState: PickerState | null = null;
+  let pickerAllItems: PickerItem[] = [];
   let permissionState: PermissionPromptState | null = null;
   let formState: FormPromptState | null = null;
+
+  let helpOpen = false;
+  let sessionFilter = '';
+  let sessionFiltering = false;
+  // Selection follows a session id because waiting sessions re-sort to the top live.
+  let sessionSelectedId: string | undefined;
+  // Pending permission/form per session from one-shot lists on navigation (never polled).
+  let pendingBySession = new Map<string, { kind: 'permission' | 'form'; label: string; count: number }>();
+  let tickTimer: ReturnType<typeof setInterval> | undefined;
 
   const resolvedPermissionIds = new Set<string>();
   const resolvedFormIds = new Set<string>();
@@ -1378,22 +1417,90 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   }
 
   function buildSessionListItems(): SessionListItem[] {
-    return sessionsData.map((session) => {
-      const isActive = session.id === activeSessionId;
+    const items = sessionsData.map((session): SessionListItem => {
+      const isActive = session.id === activeSessionId && activeSync !== undefined;
+      if (isActive) {
+        const tool = chatState.activeTools[0];
+        const pending = permissionState
+          ? {
+              pendingPermissions: permissionState.pendingCount ?? 1,
+              pendingKind: 'permission' as const,
+              pendingLabel: permissionState.request.action,
+            }
+          : formState
+            ? { pendingKind: 'form' as const, pendingLabel: formState.form.title }
+            : {};
+        return {
+          session,
+          active: true,
+          running: chatState.status.type === 'busy',
+          ...(tool
+            ? { runningDetail: tool.detail ? `${tool.name} ${tool.detail}` : tool.name }
+            : {}),
+          messageCount: chatState.messages.filter(
+            (m) => m.role === 'user' || m.role === 'assistant',
+          ).length,
+          ...pending,
+        };
+      }
+      const pending = pendingBySession.get(session.id);
+      // shortcut: running inferred from time.busy > time.idle at list time; switch to a session-status endpoint if one lands in openapi.json.
+      const { busy, idle } = session.time;
       return {
         session,
-        active: isActive,
-        running: isActive && chatState.status.type === 'busy',
-        ...(isActive && permissionState
-          ? { pendingPermissions: permissionState.pendingCount ?? 1 }
-          : {}),
+        running: busy !== undefined && (idle === undefined || busy > idle),
+        ...(pending?.kind === 'permission' ? { pendingPermissions: pending.count } : {}),
+        ...(pending ? { pendingKind: pending.kind, pendingLabel: pending.label } : {}),
       };
     });
+    return orderSessionItems(items, sessionFilter);
+  }
+
+  function syncSessionSelection(visible: SessionListItem[]): SessionListItem[] {
+    if (sessionSelectedId !== undefined) {
+      const idx = visible.findIndex((it) => it.session.id === sessionSelectedId);
+      if (idx >= 0) sessionSelectedIndex = idx;
+    }
+    if (sessionSelectedIndex >= visible.length) {
+      sessionSelectedIndex = Math.max(0, visible.length - 1);
+    }
+    sessionSelectedId = visible[sessionSelectedIndex]?.session.id;
+    return visible;
+  }
+
+  // shortcut: pending lists are scoped to workingDir while session.list() is not; widen once the API lists pending across locations.
+  async function refreshPendingIndex(targetClient: OpenCardClient): Promise<void> {
+    const location = { location: { directory: workingDir } };
+    const [perms, forms] = await Promise.allSettled([
+      Promise.resolve().then(() => targetClient.permission.request.list(location)),
+      Promise.resolve().then(() => targetClient.form.list(location)),
+    ]);
+    if (stopped || activeClient !== targetClient) return;
+    const next = new Map<string, { kind: 'permission' | 'form'; label: string; count: number }>();
+    if (forms.status === 'fulfilled') {
+      for (const form of forms.value?.data ?? []) {
+        if (!next.has(form.sessionID)) {
+          next.set(form.sessionID, { kind: 'form', label: form.title, count: 1 });
+        }
+      }
+    }
+    if (perms.status === 'fulfilled') {
+      for (const req of perms.value?.data ?? []) {
+        const prev = next.get(req.sessionID);
+        next.set(req.sessionID, {
+          kind: 'permission',
+          label: prev?.kind === 'permission' ? prev.label : req.action,
+          count: prev?.kind === 'permission' ? prev.count + 1 : 1,
+        });
+      }
+    }
+    pendingBySession = next;
   }
 
   function getListBodyRows(): number {
     if (displayBackend) {
-      return view === 'sessions' ? 4 : 6;
+      if (pickerState) return PICKER_VISIBLE_ROWS;
+      return view === 'sessions' ? SESSIONS_VISIBLE_ROWS : 6;
     }
     return Math.max(1, renderer.getSize(options.terminalSize).rows - 2);
   }
@@ -1416,19 +1523,51 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         ...(activeProfileTarget !== undefined
           ? { profileTarget: activeProfileTarget }
           : {}),
-        items: buildSessionListItems(),
+        items: syncSessionSelection(buildSessionListItems()),
         selectedIndex: sessionSelectedIndex,
         scrollOffset: sessionScrollOffset,
         loading: sessionsLoading,
         ...(sessionsError !== undefined ? { error: sessionsError } : {}),
+        directory: compactDirectory(workingDir, homeDir),
+        totalCount: sessionsData.length,
+        ...(sessionFilter ? { filter: sessionFilter } : {}),
+        ...(sessionFiltering ? { filtering: true } : {}),
+        ...(sessionsModelLabel() ? { modelLabel: sessionsModelLabel() } : {}),
+        ...(sessionsAgentLabel() ? { agentLabel: sessionsAgentLabel() } : {}),
       },
       chat: chatState,
       picker: pickerState,
       permission: effectivePermission,
       form: effectiveForm,
       paste: pasteState,
+      ...(helpOpen ? { helpOpen: true } : {}),
       spinnerTick,
     };
+  }
+
+  function sessionsModelLabel(): string | undefined {
+    return chatState.modelLabel ?? formatModelInfoLabel(defaultModel);
+  }
+
+  function sessionsAgentLabel(): string | undefined {
+    const agent = agentsData[0];
+    return chatState.agentLabel ?? (agent ? agent.name || agent.id : undefined);
+  }
+
+  // Repaint once a second only while a RUN/RECONN countdown is on screen (no network).
+  function syncTicker(state: GuiState): void {
+    const needsTick =
+      displayBackend !== undefined &&
+      !stopped &&
+      (state.connection === 'reconnecting' ||
+        (state.activeView === 'chat' && state.chat.status.type === 'busy'));
+    if (needsTick && tickTimer === undefined) {
+      tickTimer = setInterval(() => render(), 1000);
+      (tickTimer as { unref?: () => void }).unref?.();
+    } else if (!needsTick && tickTimer !== undefined) {
+      clearInterval(tickTimer);
+      tickTimer = undefined;
+    }
   }
 
   function render(): string[] {
@@ -1447,6 +1586,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       ) {
         spinnerTick = (spinnerTick + 1) % 4;
       }
+      syncTicker(state);
       renderGuiFrame({ ...state, spinnerTick }, guiCanvas);
       displayBackend.present(guiCanvas);
       return lastFrame;
@@ -1570,6 +1710,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         : syncState.lastError?.message;
 
     reconcilePendingPrompts(syncState);
+    pendingBySession.delete(syncState.sessionID);
 
     chatState = mapSessionSyncToChatState(syncState, chatState, {
       session: getActiveSessionInfo(),
@@ -1602,6 +1743,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     overrideAgentLabel = undefined;
     sessionsData = [];
     sessionSelectedIndex = 0;
+    sessionSelectedId = undefined;
     sessionScrollOffset = 0;
     sessionsLoading = false;
     sessionsError = undefined;
@@ -1617,8 +1759,13 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       status: { type: 'idle' },
     };
     pickerState = null;
+    pickerAllItems = [];
     permissionState = null;
     formState = null;
+    helpOpen = false;
+    sessionFilter = '';
+    sessionFiltering = false;
+    pendingBySession = new Map();
     resolvedPermissionIds.clear();
     resolvedFormIds.clear();
     connection = errorMessage ? 'error' : 'disconnected';
@@ -1651,6 +1798,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         targetClient.model.list(),
         targetClient.model.default(),
         targetClient.agent.list(),
+        refreshPendingIndex(targetClient),
       ]);
 
     if (stopped || activeClient !== targetClient) return;
@@ -1724,6 +1872,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     connectState = createConnectViewState(listProfiles(profilesConfig), name);
     sessionsData = [];
     sessionSelectedIndex = 0;
+    sessionSelectedId = undefined;
     sessionScrollOffset = 0;
     sessionsLoading = true;
     sessionsError = undefined;
@@ -2369,19 +2518,17 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     const currentClient = activeClient;
     if (!currentClient) return;
     try {
-      const res = await currentClient.session.list();
+      const [res] = await Promise.all([
+        currentClient.session.list(),
+        refreshPendingIndex(currentClient),
+      ]);
       if (stopped || activeClient !== currentClient) return;
       sessionsData = [...res.data];
       sessionsError = undefined;
-      if (activeSessionId) {
-        const idx = sessionsData.findIndex((s) => s.id === activeSessionId);
-        if (idx >= 0) {
-          sessionSelectedIndex = idx;
-        }
+      if (activeSessionId && sessionsData.some((s) => s.id === activeSessionId)) {
+        sessionSelectedId = activeSessionId;
       }
-      if (sessionSelectedIndex >= sessionsData.length) {
-        sessionSelectedIndex = Math.max(0, sessionsData.length - 1);
-      }
+      syncSessionSelection(buildSessionListItems());
     } catch (err) {
       if (stopped || activeClient !== currentClient) return;
       sessionsError = getErrorMessage(err);
@@ -2399,6 +2546,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       sessionsError = undefined;
       sessionsData = [created, ...sessionsData.filter((s) => s.id !== created.id)];
       sessionSelectedIndex = 0;
+      sessionSelectedId = created.id;
       sessionScrollOffset = 0;
       await openSession(created.id, created);
     } catch (err) {
@@ -2449,14 +2597,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
           model,
         };
       });
-      const activeIdx = Math.max(0, items.findIndex((it) => it.active));
-      const bodyRows = getListBodyRows();
-      pickerState = {
-        kind: 'model',
-        items,
-        selectedIndex: activeIdx,
-        scrollOffset: computeListScrollOffset(activeIdx, 0, items.length, bodyRows),
-      };
+      setPickerItems('model', items);
       render();
       return;
     }
@@ -2482,21 +2623,51 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       active: Boolean(currentAgent && (agent.id === currentAgent || agent.name === currentAgent)),
       agent,
     }));
+    setPickerItems('agent', items);
+    render();
+  }
+
+  function pickerRows(): number {
+    return displayBackend
+      ? PICKER_VISIBLE_ROWS
+      : Math.max(1, renderer.getSize(options.terminalSize).rows - 2);
+  }
+
+  function setPickerItems(kind: PickerKind, items: PickerItem[]): void {
+    pickerAllItems = items;
     const activeIdx = Math.max(0, items.findIndex((it) => it.active));
-    const bodyRows = getListBodyRows();
     pickerState = {
-      kind: 'agent',
+      kind,
       items,
       selectedIndex: activeIdx,
-      scrollOffset: computeListScrollOffset(activeIdx, 0, items.length, bodyRows),
+      scrollOffset: computeListScrollOffset(activeIdx, 0, items.length, pickerRows()),
+      totalCount: items.length,
     };
-    render();
+  }
+
+  function applyPickerFilter(filter: string): void {
+    if (!pickerState) return;
+    const query = filter.trim().toLowerCase();
+    const items = query
+      ? pickerAllItems.filter((it) =>
+          [it.label, it.detail ?? '', it.id].some((f) => f.toLowerCase().includes(query)),
+        )
+      : pickerAllItems;
+    const activeIdx = Math.max(0, items.findIndex((it) => it.active));
+    pickerState = {
+      ...pickerState,
+      items,
+      filter,
+      selectedIndex: activeIdx,
+      scrollOffset: computeListScrollOffset(activeIdx, 0, items.length, pickerRows()),
+    };
   }
 
   async function applyPickerSelection(item: PickerItem): Promise<void> {
     const currentClient = activeClient;
     const kind = pickerState?.kind;
     pickerState = null;
+    pickerAllItems = [];
     if (!currentClient || !activeSessionId || !kind) {
       render();
       return;
@@ -2525,25 +2696,31 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     }
 
     if (kind === 'agent' && item.agent) {
-      const agentId = item.agent.id || item.agent.name;
-      try {
-        await currentClient.session.switchAgent({
-          sessionID: activeSessionId,
-          agent: agentId,
-        });
-        if (stopped || activeClient !== currentClient) return;
-        overrideAgentLabel = agentId;
-        chatState = {
-          ...chatState,
-          agentLabel: agentId,
-          notice: undefined,
-        };
-      } catch (err) {
-        if (stopped || activeClient !== currentClient) return;
-        chatState = { ...chatState, notice: `Err: ${getErrorMessage(err)}` };
-      }
-      render();
+      await switchAgentTo(item.agent);
     }
+  }
+
+  async function switchAgentTo(agent: AgentInfo): Promise<void> {
+    const currentClient = activeClient;
+    if (!currentClient || !activeSessionId) return;
+    const agentId = agent.id || agent.name;
+    try {
+      await currentClient.session.switchAgent({
+        sessionID: activeSessionId,
+        agent: agentId,
+      });
+      if (stopped || activeClient !== currentClient) return;
+      overrideAgentLabel = agentId;
+      chatState = {
+        ...chatState,
+        agentLabel: agentId,
+        notice: undefined,
+      };
+    } catch (err) {
+      if (stopped || activeClient !== currentClient) return;
+      chatState = { ...chatState, notice: `Err: ${getErrorMessage(err)}` };
+    }
+    render();
   }
 
   async function submitPermissionDecision(decision: PermissionDecision): Promise<void> {
@@ -2709,6 +2886,14 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
 
     if (action.type === 'back' || action.type === 'interrupt') {
       pickerState = null;
+      pickerAllItems = [];
+      render();
+      return;
+    }
+    const filter = pickerState.filter ?? '';
+    const editedFilter = editPromptBuffer(filter, filter.length, action);
+    if (editedFilter && action.type !== 'newline' && editedFilter.text !== filter) {
+      applyPickerFilter(editedFilter.text.replace(/\n/g, ''));
       render();
       return;
     }
@@ -2760,56 +2945,51 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     }
   }
 
+  function moveSessionSelection(index: number, visible: readonly SessionListItem[]): void {
+    const count = visible.length;
+    sessionSelectedIndex = Math.max(0, Math.min(count - 1, index));
+    sessionSelectedId = visible[sessionSelectedIndex]?.session.id;
+    sessionScrollOffset = computeListScrollOffset(
+      sessionSelectedIndex,
+      sessionScrollOffset,
+      count,
+      getListBodyRows(),
+    );
+  }
+
   async function handleSessionsAction(action: KeyAction): Promise<void> {
-    const count = sessionsData.length;
-    const bodyRows = getListBodyRows();
+    const visible = syncSessionSelection(buildSessionListItems());
+    const count = visible.length;
 
     switch (action.type) {
       case 'nav_up':
       case 'scroll_up': {
         if (count === 0) return;
-        sessionSelectedIndex = Math.max(0, sessionSelectedIndex - 1);
-        sessionScrollOffset = computeListScrollOffset(
-          sessionSelectedIndex,
-          sessionScrollOffset,
-          count,
-          bodyRows,
-        );
+        moveSessionSelection(sessionSelectedIndex - 1, visible);
         render();
         return;
       }
       case 'nav_down':
       case 'scroll_down': {
         if (count === 0) return;
-        sessionSelectedIndex = Math.min(count - 1, sessionSelectedIndex + 1);
-        sessionScrollOffset = computeListScrollOffset(
-          sessionSelectedIndex,
-          sessionScrollOffset,
-          count,
-          bodyRows,
-        );
+        moveSessionSelection(sessionSelectedIndex + 1, visible);
         render();
         return;
       }
       case 'select_option': {
-        const target = sessionsData[action.index];
+        const target = visible[action.index]?.session;
         if (!target) return;
-        sessionSelectedIndex = action.index;
-        sessionScrollOffset = computeListScrollOffset(
-          sessionSelectedIndex,
-          sessionScrollOffset,
-          count,
-          bodyRows,
-        );
+        moveSessionSelection(action.index, visible);
         await openSession(target.id, target);
         return;
       }
       case 'submit': {
         if (count === 0) {
+          if (sessionFilter) return;
           await createAndOpenSession();
           return;
         }
-        const target = sessionsData[sessionSelectedIndex];
+        const target = visible[sessionSelectedIndex]?.session;
         if (target) {
           await openSession(target.id, target);
         }
@@ -2818,12 +2998,27 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       case 'new_session':
         await createAndOpenSession();
         return;
+      case 'filter':
+        // shortcut: --display tui doesn't draw the filter line, so `/` is GUI-only; add it to src/ui/views/sessions.ts to enable.
+        if (!displayBackend) return;
+        sessionFiltering = true;
+        render();
+        return;
+      case 'retry':
+        activeSync?.retryNow();
+        return;
       case 'input':
         if (action.text === 's' || action.text === 'S') {
           await switchToConnect();
         }
         return;
       case 'back':
+        if (sessionFilter) {
+          sessionFilter = '';
+          moveSessionSelection(0, buildSessionListItems());
+          render();
+          return;
+        }
         await switchToConnect();
         return;
       case 'interrupt':
@@ -2831,6 +3026,39 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         return;
       default:
         return;
+    }
+  }
+
+  /** `/` filter mode: keys arrive in the picker context so letters type into the query. */
+  async function handleSessionsFilterAction(action: KeyAction): Promise<void> {
+    switch (action.type) {
+      case 'back':
+      case 'interrupt':
+        sessionFiltering = false;
+        sessionFilter = '';
+        moveSessionSelection(0, buildSessionListItems());
+        render();
+        return;
+      case 'submit':
+      case 'select_option':
+        sessionFiltering = false;
+        await handleSessionsAction(action);
+        if (view === 'chat') sessionFilter = '';
+        return;
+      case 'nav_up':
+      case 'nav_down':
+      case 'scroll_up':
+      case 'scroll_down':
+        await handleSessionsAction(action);
+        return;
+      default: {
+        if (action.type === 'newline') return;
+        const edited = editPromptBuffer(sessionFilter, sessionFilter.length, action);
+        if (!edited) return;
+        sessionFilter = edited.text;
+        moveSessionSelection(0, buildSessionListItems());
+        render();
+      }
     }
   }
 
@@ -2927,6 +3155,8 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       case 'session_list':
         view = 'sessions';
         pickerState = null;
+        pickerAllItems = [];
+        sessionFiltering = false;
         render();
         await refreshSessionsList();
         if (view === 'sessions' && !stopped) {
@@ -2938,9 +3168,45 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         await createAndOpenSession();
         return;
 
+      case 'cycle_agent':
+        await cycleAgent();
+        return;
+
+      case 'toggle_thinking':
+        chatState = { ...chatState, showThinking: !chatState.showThinking };
+        render();
+        return;
+
+      case 'retry':
+        activeSync?.retryNow();
+        return;
+
       default:
         return;
     }
+  }
+
+  async function cycleAgent(): Promise<void> {
+    const currentClient = activeClient;
+    if (!currentClient || !activeSessionId) return;
+    if (agentsData.length === 0) {
+      try {
+        const res = await currentClient.agent.list();
+        if (stopped || activeClient !== currentClient) return;
+        const visible = res.data.filter((a) => !a.hidden && a.mode !== 'subagent');
+        agentsData = visible.length > 0 ? visible : [...res.data];
+      } catch (err) {
+        if (stopped || activeClient !== currentClient) return;
+        chatState = { ...chatState, notice: `Err: ${getErrorMessage(err)}` };
+        render();
+        return;
+      }
+    }
+    if (agentsData.length === 0) return;
+    const current = chatState.agentLabel;
+    const idx = agentsData.findIndex((a) => a.id === current || a.name === current);
+    const next = agentsData[(idx + 1) % agentsData.length];
+    if (next) await switchAgentTo(next);
   }
 
   async function handleAction(action: KeyAction): Promise<void> {
@@ -2956,6 +3222,22 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         return;
       }
     }
+    if (helpOpen) {
+      // Any key closes the keys overlay (and is swallowed so it can't act underneath).
+      helpOpen = false;
+      render();
+      return;
+    }
+    if (action.type === 'help') {
+      const ctx = getGuiKeyContext(getState());
+      // The --display tui fallback has no keys overlay to show.
+      if (displayBackend && ctx !== 'permission' && ctx !== 'form') {
+        helpOpen = true;
+        render();
+      }
+      return;
+    }
+
     if (action.type === 'quit') {
       await stop();
       return;
@@ -2987,7 +3269,11 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         await handleSessionsAction(action);
         return;
       case 'picker':
-        await handlePickerAction(action);
+        if (pickerState) {
+          await handlePickerAction(action);
+        } else if (view === 'sessions' && sessionFiltering) {
+          await handleSessionsFilterAction(action);
+        }
         return;
       case 'permission':
         await handlePermissionAction(action);
@@ -3180,6 +3466,10 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     if (pollTimer !== undefined) {
       clearInterval(pollTimer);
       pollTimer = undefined;
+    }
+    if (tickTimer !== undefined) {
+      clearInterval(tickTimer);
+      tickTimer = undefined;
     }
     detachListeners();
     if (displayBackend) {

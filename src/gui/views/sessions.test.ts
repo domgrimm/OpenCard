@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { SessionInfo } from '@opencode/client';
+import { createDefaultGuiState, getGuiKeyContext, renderGuiFrame } from '../renderer.ts';
+import { GUI_THEME } from '../types.ts';
+import { buildKeySheet, formatKeycapLabel } from './help.ts';
+import {
+  compactDirectory,
+  orderSessionItems,
+  sessionStateLine,
+  SESSIONS_VISIBLE_ROWS,
+} from './sessions.ts';
+
+function session(id: string, title: string): SessionInfo {
+  return {
+    id,
+    projectID: 'p',
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: 1, updated: 2 },
+    title,
+    location: { directory: '/x' },
+  } as SessionInfo;
+}
+
+test('waiting sessions sort first and the filter matches titles case-insensitively', () => {
+  const items = [
+    { session: session('a', 'Alpha') },
+    { session: session('b', 'Beta'), running: true },
+    { session: session('c', 'Gamma'), pendingKind: 'form' as const, pendingLabel: 'pick db' },
+  ];
+  assert.deepEqual(orderSessionItems(items).map((i) => i.session.id), ['c', 'a', 'b']);
+  assert.deepEqual(orderSessionItems(items, 'ALP').map((i) => i.session.id), ['a']);
+  assert.equal(sessionStateLine(items[2]!).text, '▲ waiting on you · answer pick db');
+  assert.equal(
+    sessionStateLine({ session: session('d', 'D'), pendingPermissions: 1, pendingLabel: 'bash' }).text,
+    '▲ waiting on you · approve bash',
+  );
+  assert.equal(sessionStateLine({ ...items[1]!, runningDetail: 'edit a.ts' }).text, '● running · edit a.ts');
+  assert.equal(sessionStateLine({ ...items[0]!, messageCount: 1 }).text, 'idle · 1 message');
+  assert.equal(compactDirectory('/home/me/dev/x', '/home/me'), '~/dev/x');
+  assert.equal(SESSIONS_VISIBLE_ROWS, 5);
+});
+
+test('sessions view draws amber state line, no header chips, and filter routes to picker keys', () => {
+  const base = createDefaultGuiState({ activeView: 'sessions', connection: 'connected' });
+  const state = {
+    ...base,
+    sessions: {
+      ...base.sessions,
+      directory: '~/dev/opencard',
+      items: [{ session: session('a', 'Add pairing flow'), pendingPermissions: 1, pendingLabel: 'bash' }],
+    },
+  };
+  const canvas = renderGuiFrame(state);
+  // Selected first row: accent bar on the left edge of the 22px row at y=29.
+  assert.equal(canvas.getPixel(0, 30), GUI_THEME.accent);
+  let amber = 0;
+  for (let x = 17; x < 200; x++) {
+    for (let y = 41; y < 50; y++) if (canvas.getPixel(x, y) === GUI_THEME.yellow) amber++;
+  }
+  assert.ok(amber > 20, 'waiting line renders amber');
+  assert.equal(getGuiKeyContext({ ...state, sessions: { ...state.sessions, filtering: true } }), 'picker');
+});
+
+test('keys overlay sheet comes from keymap labels', () => {
+  assert.equal(formatKeycapLabel('Alt+Enter'), 'Alt⏎');
+  assert.equal(formatKeycapLabel('Ctrl+N'), 'Ctrl n');
+  assert.equal(formatKeycapLabel('Enter'), '⏎');
+  const [left, right] = buildKeySheet('chat');
+  const keys = Object.fromEntries(left[0]!.rows.map((r) => [r.label, r.key]));
+  assert.deepEqual(keys, {
+    send: '⏎',
+    'new line': 'Alt⏎',
+    'stop run': 'Esc',
+    scroll: 'Alt jk',
+    'next agent': 'Tab',
+    model: 'Alt m',
+    'show thinking': 'Alt t',
+  });
+  assert.deepEqual(right.map((s) => s.title), ['GO TO', 'WHEN ASKED']);
+  assert.equal(right[1]!.rows[0]!.tone, 'warn');
+  const [sessionsLeft] = buildKeySheet('sessions');
+  assert.equal(sessionsLeft[0]!.rows.find((r) => r.label === 'filter')?.key, '/');
+});
