@@ -40,7 +40,8 @@ permissions and model calls all stay on the server.
 
 - An OpenCode **v2** server you can reach (`opencode serve`, LAN, Tailscale,
   SSH tunnel, HTTPS reverse proxy, or `opencode pair --remote`).
-- [Bun](https://bun.sh) to build or run from source.
+- [Bun](https://bun.sh) to run from source. To just build the package, Node is
+  enough: `scripts/package-deb.sh` fetches Bun through `npx` if it isn't installed.
 - On the device: Debian / Raspberry Pi OS (aarch64).
 
 ## Install on the Cardputer

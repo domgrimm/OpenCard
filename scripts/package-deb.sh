@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the CardputerZero launcher package: dist/opencard_<version>-<rev>_arm64.deb
-# Needs only bun, tar and ar (no dpkg-deb), so it runs on any Linux or macOS host.
+# Needs Bun (or Node's npx), tar and ar; no dpkg-deb, so it runs on any Linux or macOS host.
 #
 #   scripts/package-deb.sh                  # cross-compile for arm64 and package
 #   BINARY=./opencard scripts/package-deb.sh  # package a binary you already built
@@ -31,7 +31,17 @@ mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/share/APPLaunch/applicatio
 if [[ -n "${BINARY:-}" ]]; then
   install -m 0755 "$BINARY" "$STAGE/usr/bin/$PACKAGE"
 else
-  bun build --compile --target=bun-linux-arm64 --outfile "$STAGE/usr/bin/$PACKAGE" src/main.ts
+  # No global Bun needed: fall back to a pinned one via npx.
+  if command -v bun >/dev/null 2>&1; then
+    BUN=(bun)
+  elif command -v npx >/dev/null 2>&1; then
+    BUN=(npx --yes bun@1.3.14)
+  else
+    echo "package-deb: needs Bun (curl -fsSL https://bun.sh/install | bash) or Node's npx" >&2
+    exit 1
+  fi
+  [[ -d node_modules/@opencode/client ]] || "${BUN[@]}" install
+  "${BUN[@]}" build --compile --target=bun-linux-arm64 --outfile "$STAGE/usr/bin/$PACKAGE" src/main.ts
   chmod 0755 "$STAGE/usr/bin/$PACKAGE"
 fi
 
