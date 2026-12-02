@@ -357,6 +357,16 @@ describe('gui/backend (fbdev, sdl2, memory, detectDisplayKind)', () => {
       }),
       'sdl',
     );
+    // The stock CardputerZero launcher passes the HDMI desktop's variables along with the panel.
+    assert.equal(
+      detectDisplayKind({
+        isBun: true,
+        env: { DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-1', APPLAUNCH_LINUX_FBDEV_DEVICE: '/dev/fb_lcd' },
+        existsSync: () => true,
+        isTTY: false,
+      }),
+      'fb',
+    );
     assert.equal(
       detectDisplayKind({
         isBun: false,

@@ -107,6 +107,11 @@ export function detectDisplayKind(
     return requested;
   }
 
+  // A launcher naming the panel wins: the stock CardputerZero launcher also passes the HDMI desktop's DISPLAY/WAYLAND_DISPLAY.
+  if (FBDEV_ENV_VARS.some((key) => Boolean(env[key]?.trim()))) {
+    return 'fb';
+  }
+
   if (
     bunRuntime &&
     (Boolean(env.DISPLAY?.trim()) || Boolean(env.WAYLAND_DISPLAY?.trim()))
@@ -115,7 +120,6 @@ export function detectDisplayKind(
   }
 
   if (
-    FBDEV_ENV_VARS.some((key) => Boolean(env[key]?.trim())) ||
     existsSync('/dev/fb0') ||
     existsSync('/dev/fb1')
   ) {
