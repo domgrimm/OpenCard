@@ -583,8 +583,10 @@ export async function redeemPairingCode(options: RedeemPairingOptions): Promise<
     return {
       token: session.token,
       tokenFile: resolvedPath,
+      // OpenCode's pairing token is the Basic-auth password for user "opencode", not a bearer token.
       tokenRef: {
-        kind: "bearer",
+        kind: "basic",
+        username: "opencode",
         file: options.tokenFile,
       },
     };

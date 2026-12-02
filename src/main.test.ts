@@ -509,7 +509,7 @@ describe('main CLI arg parsing and pairing', () => {
       assert.equal(connected.profileName, 'opentunnel');
       assert.equal(
         new Headers(capturedHeaders).get('Authorization'),
-        'Bearer super-secret-bearer-token',
+        `Basic ${Buffer.from('opencode:super-secret-bearer-token').toString('base64')}`,
       );
       assert.equal(fs.readFileSync(tokenFile, 'utf8').trim(), 'super-secret-bearer-token');
       assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o600);
@@ -518,7 +518,8 @@ describe('main CLI arg parsing and pairing', () => {
       assert.equal(savedRaw.includes('super-secret-bearer-token'), false);
       const reloaded = loadProfiles({ path: profilesPath });
       assert.deepEqual(reloaded.profiles.opentunnel?.tokenRef, {
-        kind: 'bearer',
+        kind: 'basic',
+        username: 'opencode',
         file: tokenFile,
       });
     } finally {
@@ -1358,7 +1359,7 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
       assert.equal(profilesRaw.includes('paired-secret-token-xyz'), false);
       assert.equal(profilesRaw.includes('PAIR888x'), false);
       const saved = loadProfiles({ path: profilesPath }).profiles.tunnel;
-      assert.deepEqual(saved?.tokenRef, { kind: 'bearer', file: tokenFile });
+      assert.deepEqual(saved?.tokenRef, { kind: 'basic', username: 'opencode', file: tokenFile });
       assert.equal(saved?.kind, 'opentunnel');
 
       await app.stop();
@@ -1375,8 +1376,13 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
       const devbox = { kind: 'tailscale' as const, baseUrl: 'http://10.0.0.9:4096', tokenRef: { kind: 'none' as const } };
       saveProfiles({ ...createDefaultProfilesConfig(), defaultProfile: 'devbox', profiles: { devbox } }, { path: profilesPath });
       const spy = createRawClientSpy({ pairToken: 'pasted-token-abc' });
+      const authSeen: (string | null)[] = [];
+      const makeClient: typeof spy.makeClient = (opts) => {
+        authSeen.push(new Headers(opts.headers).get('Authorization'));
+        return spy.makeClient(opts);
+      };
       let bridgeOpts: PasteBridgeOptions | undefined;
-      const app = makeConnectApp(tmpDir, profilesPath, spy.makeClient, {
+      const app = makeConnectApp(tmpDir, profilesPath, makeClient, {
         startPasteBridge: (opts) => {
           bridgeOpts = opts;
           return {
@@ -1399,6 +1405,9 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
       assert.equal(connect.step, 3);
       assert.equal(connect.editingName, undefined);
       assert.ok(connect.profileName.length > 0, 'step 3 names the profile');
+      // The pairing token is the Basic-auth password for user "opencode", never a bearer token.
+      assert.ok(authSeen.includes(`Basic ${Buffer.from('opencode:pasted-token-abc').toString('base64')}`));
+      assert.ok(!authSeen.some((h) => h?.startsWith('Bearer')));
 
       await app.dispatchKeyAction({ type: 'submit' });
       await flushMicrotasks();

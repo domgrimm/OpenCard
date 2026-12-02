@@ -716,7 +716,7 @@ export function buildProfileFromConnectState(
     : state.authMethod === 'none'
       ? { kind: 'none' }
       : buildAuthRef(
-          state.authMethod === 'basic' ? 'basic' : 'bearer',
+          state.authMethod === 'basic' || isPairCode ? 'basic' : 'bearer',
           existing?.tokenRef,
           tokenFile,
         );

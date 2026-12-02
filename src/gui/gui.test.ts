@@ -407,7 +407,7 @@ describe('gui/views & renderer at 320x170', () => {
     assert.equal(built.isPairCode, true);
     assert.equal(built.secret, 'PAIR-1234');
     assert.equal(built.profile.baseUrl, 'http://tunnel.example.test');
-    assert.equal(built.profile.tokenRef?.kind, 'bearer');
+    assert.equal(built.profile.tokenRef?.kind, 'basic');
     assert.equal(built.profile.tokenRef?.file, '~/.config/opencard/tunnel2.token');
 
     // Editing an existing file-backed profile with blank secret preserves existing tokenRef.file

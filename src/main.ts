@@ -562,7 +562,7 @@ export async function connectProfileClient(
         ...effectiveProfile,
         tokenRef: { kind: 'none' },
       };
-      transientAuthHeader = `Bearer ${pairing.token}`;
+      transientAuthHeader = buildTransientAuthHeader('basic', pairing.token);
     }
   } else if (options.args.tokenFile) {
     effectiveProfile = {
@@ -2007,7 +2007,8 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
             token = redeemed.token;
             pairedToken = { baseUrl, code, token };
           }
-          transientHeaders = { Authorization: `Bearer ${token}` };
+          // The pairing token is the Basic-auth password for user "opencode".
+          transientHeaders = { Authorization: buildTransientAuthHeader('basic', token) };
           profile = { kind: kindForPairUrl(baseUrl), baseUrl, tokenRef: { kind: 'none' } };
           credential = 'paired';
         } else if (existing?.tokenRef && existing.tokenRef.kind !== 'none') {

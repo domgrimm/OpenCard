@@ -163,7 +163,8 @@ describe('connect wizard reducer', () => {
     assert.equal(s.method, 'pair');
     assert.deepEqual(buildProfileFromConnectState(s).profile.tokenRef, tunnel.profile.tokenRef);
     assert.deepEqual(buildProfileFromConnectState(s, '/t/tunnel.token').profile.tokenRef, {
-      kind: 'bearer',
+      kind: 'basic',
+      username: 'opencode',
       file: '/t/tunnel.token',
     });
   });

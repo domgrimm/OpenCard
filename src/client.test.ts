@@ -516,7 +516,7 @@ describe("client factory, wrappers, and pairing", () => {
       assert.equal(result.expiresIn, 300);
       assert.equal(result.token, "tok_paired_secret");
       assert.equal(result.tokenFile, tokenFile);
-      assert.deepEqual(result.tokenRef, { kind: "bearer", file: tokenFile });
+      assert.deepEqual(result.tokenRef, { kind: "basic", username: "opencode", file: tokenFile });
 
       const stat = fs.statSync(tokenFile);
       assert.equal(stat.mode & 0o777, TOKEN_FILE_MODE);
