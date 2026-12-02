@@ -16,11 +16,34 @@ export type ConnectFieldId =
   | 'profileName'
   | 'kind'
   | 'baseUrl'
+  | 'port'
   | 'authMethod'
   | 'secret'
+  | 'openOnBoot'
   | 'connectBtn'
   | 'testBtn'
   | 'deleteBtn';
+
+/** Add-server wizard step 1 choices (AddMethod artboard), each maps to a ProfileKind. */
+export type ConnectMethod = 'pair' | 'url' | 'ssh' | 'proxy' | 'local';
+
+/** 0 = servers list (no wizard), 1 = method, 2 = details, 3 = test & save. */
+export type ConnectStep = 0 | 1 | 2 | 3;
+
+/** Step 3 checklist, filled by the probe that runs when leaving step 2. */
+export interface ConnectCheckResult {
+  readonly serverVersion?: string;
+  readonly credential: 'paired' | 'entered' | 'saved' | 'none';
+  readonly sessionsFound?: number;
+  readonly sessionsError?: string;
+}
+
+/** Boot countdown before auto-opening the `openOnBoot` profile. */
+export interface ConnectAutoOpen {
+  readonly name: string;
+  readonly startedAt: number;
+  readonly durationMs: number;
+}
 
 export interface ConnectViewState {
   readonly profiles: readonly ProfileSummary[];
@@ -39,6 +62,19 @@ export interface ConnectViewState {
   readonly statusMessage?: string;
   readonly errorMessage?: string;
   readonly busy: boolean;
+  /** Wizard step; 0 (or absent) means the servers list is showing. */
+  readonly step?: ConnectStep;
+  readonly method?: ConnectMethod;
+  /** Local port for the SSH-tunnel / this-device methods (baseUrl follows it). */
+  readonly port?: string;
+  readonly portCursor?: number;
+  readonly openOnBoot?: boolean;
+  /** Name of the saved profile being edited (undefined when adding). */
+  readonly editingName?: string;
+  readonly check?: ConnectCheckResult;
+  /** Servers list: delete confirmation sheet for the selected row. */
+  readonly confirmDelete?: boolean;
+  readonly autoOpen?: ConnectAutoOpen;
 }
 
 export type GuiView = 'servers' | 'connect' | 'sessions' | 'chat';

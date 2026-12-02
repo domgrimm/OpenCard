@@ -146,7 +146,7 @@ export function renderGuiFrame(
   if (state.paste) {
     renderPasteView(state.paste, target);
   } else if (state.activeView === 'servers') {
-    renderServersView(state, target);
+    renderServersView(state, target, nowMs);
   } else if (state.activeView === 'connect') {
     renderConnectView(state, target);
   } else if (state.activeView === 'sessions') {

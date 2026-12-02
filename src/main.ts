@@ -38,12 +38,26 @@ import {
   type ResolvedDisplayMode,
 } from './gui/backend.ts';
 import { getGuiKeyContext, renderGuiFrame } from './gui/renderer.ts';
-import type { ConnectViewState, GuiState, GuiView } from './gui/types.ts';
+import type {
+  ConnectCheckResult,
+  ConnectViewState,
+  GuiState,
+  GuiView,
+} from './gui/types.ts';
 import {
+  CONNECT_METHODS,
   applyConnectKeyAction,
+  beginAddWizard,
+  beginEditWizard,
   buildProfileFromConnectState,
   createConnectViewState,
+  enterTestStep,
+  getEditedProfile,
+  getWizardFields,
+  kindForPairUrl,
+  normalizeServerUrl,
 } from './gui/views/connect.ts';
+import { applyServersKeyAction, formatServerDetails } from './gui/views/servers.ts';
 import {
   DEFAULT_ESC_TIMEOUT_MS,
   KeyParser,
@@ -51,16 +65,20 @@ import {
 } from './keymap.ts';
 import {
   PROFILES_ENV_VAR,
+  TOKENS_DIR_NAME,
   createDefaultProfilesConfig,
+  defaultTokenFilePath,
   deleteProfile,
+  getAutoOpenProfile,
   listProfiles,
   loadProfiles,
+  resolveProfileAuth,
   resolveProfilesPath,
   saveProfiles,
   selectProfile,
+  setOpenOnBoot,
   upsertProfile,
   writeProfileTokenFile,
-  type AuthRef,
   type EnvMap,
   type Profile,
   type ProfilesConfig,
@@ -94,6 +112,9 @@ import { computeListScrollOffset } from './ui/views/sessions.ts';
 export const PROFILE_ENV_VAR = 'OPENCARD_PROFILE';
 export const DISPLAY_ENV_VAR = 'OPENCARD_DISPLAY';
 export const DEFAULT_SDL_POLL_INTERVAL_MS = 16;
+/** Boot countdown before the `openOnBoot` server opens (Main artboard banner). */
+export const AUTO_OPEN_DELAY_MS = 3000;
+const AUTO_OPEN_TICK_MS = 100;
 
 const DISPLAY_MODES: readonly DisplayMode[] = [
   'auto',
@@ -187,6 +208,8 @@ export interface OpenCardAppOptions {
   readonly escTimeoutMs?: number;
   readonly attachProcessSignals?: boolean;
   readonly onExit?: (code: number) => void;
+  /** Start the boot countdown for `profilesConfig.openOnBoot`; omitted = no auto-open. */
+  readonly autoOpenDelayMs?: number;
 }
 
 export interface OpenCardApp {
@@ -1103,37 +1126,89 @@ function removeListener(
   }
 }
 
-function formatConnectTuiLines(connect: ConnectViewState, cols: number): string[] {
-  const slotLabel = connect.isNewProfile
-    ? '+ New Profile'
-    : `${sanitizeDisplayText(connect.profileName || 'local')} (${connect.selectedProfileIndex + 1}/${Math.max(1, connect.profiles.length)}) | + New`;
-  const mark = (field: ConnectViewState['focus'], text: string) =>
-    connect.focus === field ? `> ${text}` : `  ${text}`;
-  const maskSecret =
-    connect.authMethod === 'pair-code'
-      ? connect.secret
-      : '•'.repeat(connect.secret.length);
-  const banner = connect.errorMessage
-    ? `! ${sanitizeDisplayText(connect.errorMessage)}`
-    : connect.statusMessage
-      ? `* ${sanitizeDisplayText(connect.statusMessage)}`
-      : `  ${sanitizeDisplayText(connect.existingTokenSummary || 'Ready')}`;
+function tuiMark(focused: boolean, text: string): string {
+  return focused ? `> ${text}` : `  ${text}`;
+}
 
-  const lines = [
-    `OpenCard Login${connect.busy ? ' [BUSY]' : ''}`,
-    mark('profileSelect', `Prof: < ${slotLabel} >`),
-    mark('profileName', `Name: ${sanitizeDisplayText(connect.profileName)}`),
-    mark('kind', `Mode: < ${connect.kind} >`),
-    mark('baseUrl', `URL:  ${sanitizeDisplayText(connect.baseUrl)}`),
-    mark('authMethod', `Auth: < ${connect.authMethod} >`),
-    mark(
-      'secret',
-      `${connect.authMethod === 'pair-code' ? 'Code' : 'Pass'}: ${maskSecret || '(empty)'}`,
-    ),
-    `${connect.focus === 'connectBtn' ? '[Connect]' : ' Connect '} ${connect.focus === 'testBtn' ? '[Test]' : ' Test '} ${connect.focus === 'deleteBtn' ? '[Del]' : ' Del '}`,
-    banner,
-    'Tab:next <-/->:opt Enter:go Esc:back',
-  ];
+function formatServersTuiLines(
+  connect: ConnectViewState,
+  connection: ConnectionState,
+  connectionError: string | undefined,
+  size: TerminalSize,
+  nowMs: number = Date.now(),
+): string[] {
+  const { cols, rows } = size;
+  const state = connect.busy ? 'connecting' : connection === 'error' ? 'error' : 'offline';
+  const lines = [`OpenCard  ${state}`, `Servers (${connect.profiles.length} saved)`];
+  const count = connect.profiles.length;
+  // Header 2 + add row + banner + footer = 5 lines; each server takes 2.
+  const visible = Math.max(1, Math.floor((rows - 5) / 2));
+  const sel = Math.min(connect.selectedProfileIndex, count);
+  const offset = Math.max(0, Math.min(sel, count - 1) - visible + 1);
+  connect.profiles.slice(offset, offset + visible).forEach((p, j) => {
+    const selected = offset + j === connect.selectedProfileIndex;
+    lines.push(tuiMark(selected, `${sanitizeDisplayText(p.name)} [${p.profile.kind}]`));
+    lines.push(`    ${formatServerDetails(p, nowMs)}`);
+  });
+  lines.push(tuiMark(connect.selectedProfileIndex >= connect.profiles.length, '+ Add server'));
+  if (connect.autoOpen) {
+    const left = connect.autoOpen.startedAt + connect.autoOpen.durationMs - nowMs;
+    lines.push(
+      `Opening ${sanitizeDisplayText(connect.autoOpen.name)} in ${Math.max(0, Math.ceil(left / 1000))}s · any key stays`,
+    );
+  } else if (connect.confirmDelete) {
+    lines.push('Delete this server? y delete · Esc keep');
+  } else if (connect.errorMessage || connectionError) {
+    lines.push(`! ${sanitizeDisplayText(connect.errorMessage ?? connectionError ?? '')}`);
+  } else if (connect.statusMessage) {
+    lines.push(`* ${sanitizeDisplayText(connect.statusMessage)}`);
+  }
+  lines.push('Enter:connect e:edit +:add d:del q:quit');
+  return lines.map((line) => line.slice(0, Math.max(0, cols)));
+}
+
+function formatConnectTuiLines(connect: ConnectViewState, cols: number): string[] {
+  const step = connect.step || 1;
+  const lines: string[] = [`Add server ${step}/3${connect.busy ? ' [BUSY]' : ''}`];
+  if (step === 1) {
+    CONNECT_METHODS.forEach((m, i) => {
+      lines.push(tuiMark(m.id === connect.method, `${i + 1} ${m.title}`));
+    });
+    lines.push('Up/Down:choose Enter:next Esc:cancel');
+  } else if (step === 2) {
+    const fields = getWizardFields(connect);
+    for (const field of fields) {
+      const focused = connect.focus === field;
+      if (field === 'baseUrl') {
+        lines.push(tuiMark(focused, `Server: ${sanitizeDisplayText(connect.baseUrl)}`));
+      } else if (field === 'port') {
+        lines.push(tuiMark(focused, `Port: ${connect.port ?? ''}`));
+      } else if (field === 'authMethod') {
+        lines.push(tuiMark(focused, `Auth: < ${connect.authMethod} >`));
+      } else if (field === 'secret') {
+        const shown =
+          connect.method === 'pair'
+            ? connect.secret
+            : '•'.repeat(connect.secret.length);
+        lines.push(tuiMark(focused, `${connect.method === 'pair' ? 'Code' : 'Secret'}: ${shown}`));
+      }
+    }
+    if (connect.method === 'pair') lines.push('Alt+r ask server  Alt+p paste');
+    lines.push('Enter:test Tab:field Esc:back');
+  } else {
+    const check = connect.check;
+    lines.push(`Server ${check?.serverVersion ?? '?'} · ${check?.sessionsFound ?? 0} sessions`);
+    lines.push(tuiMark(connect.focus === 'profileName', `Name: ${sanitizeDisplayText(connect.profileName)}`));
+    lines.push(
+      tuiMark(connect.focus === 'openOnBoot', `[${connect.openOnBoot ? 'x' : ' '}] Open on boot`),
+    );
+    lines.push('Enter:save&open Space:toggle Esc:back');
+  }
+  if (connect.errorMessage) {
+    lines.push(`! ${sanitizeDisplayText(connect.errorMessage)}`);
+  } else if (connect.statusMessage) {
+    lines.push(`* ${sanitizeDisplayText(connect.statusMessage)}`);
+  }
   return lines.map((line) => line.slice(0, Math.max(0, cols)));
 }
 
@@ -1142,7 +1217,7 @@ function validateConnectInputs(state: ConnectViewState): {
   baseUrl: string;
 } {
   const name = sanitizeDisplayText(state.profileName).trim() || 'remote';
-  const baseUrl = sanitizeDisplayText(state.baseUrl).trim().replace(/\/+$/, '');
+  const baseUrl = normalizeServerUrl(state.baseUrl);
   if (!baseUrl) {
     throw new Error('Server URL is required');
   }
@@ -1211,13 +1286,21 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
 
   let view: GuiView =
     options.initialView ??
-    (options.initialSessionID ? 'chat' : activeClient ? 'sessions' : 'connect');
+    (options.initialSessionID ? 'chat' : activeClient ? 'sessions' : 'servers');
+  const isConnectView = (v: GuiView): boolean => v === 'connect' || v === 'servers';
   const keyParser = new KeyParser(view);
 
   let connectState: ConnectViewState = createConnectViewState(
     listProfiles(profilesConfig),
     options.profileName,
   );
+  if (view === 'connect') {
+    connectState = beginAddWizard(connectState);
+  }
+  // Redeemed pairing token held only in memory between wizard steps 2 and 3.
+  let pairedToken: { baseUrl: string; code: string; token: string } | undefined;
+  let autoOpenTimer: ReturnType<typeof setTimeout> | undefined;
+  let autoOpenTicker: ReturnType<typeof setInterval> | undefined;
   if (options.initialConnectError) {
     connectState = {
       ...connectState,
@@ -1227,7 +1310,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
 
   let connection: ConnectionState = options.initialConnectError
     ? 'error'
-    : view === 'connect'
+    : isConnectView(view)
       ? 'disconnected'
       : 'connecting';
   let connectionError: string | undefined = options.initialConnectError;
@@ -1237,7 +1320,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   let sessionsData: SessionInfo[] = [];
   let sessionSelectedIndex = 0;
   let sessionScrollOffset = 0;
-  let sessionsLoading = view !== 'connect';
+  let sessionsLoading = !isConnectView(view);
   let sessionsError: string | undefined;
 
   let modelsData: ModelInfo[] = [];
@@ -1363,9 +1446,12 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       return lastFrame;
     }
 
-    if (state.activeView === 'connect') {
+    if (isConnectView(state.activeView)) {
       const size = renderer.getSize(options.terminalSize);
-      const lines = formatConnectTuiLines(state.connect, size.cols);
+      const lines =
+        state.activeView === 'servers'
+          ? formatServersTuiLines(state.connect, state.connection, state.connectionError, size)
+          : formatConnectTuiLines(state.connect, size.cols);
       tuiConnectPrevLines = writeFrame(
         stdout,
         lines,
@@ -1532,7 +1618,8 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     connection = errorMessage ? 'error' : 'disconnected';
     connectionError = errorMessage;
     serverInfoLabel = undefined;
-    view = 'connect';
+    pairedToken = undefined;
+    view = 'servers';
     connectState = createConnectViewState(
       listProfiles(profilesConfig),
       activeProfileName,
@@ -1604,327 +1691,381 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     render();
   }
 
-  function buildCandidateClientForConnect(optionsArg: {
-    baseUrl: string;
-    existing?: Profile;
-    allowEnteredSecret: boolean;
-  }): {
-    client: OpenCardClient;
-    profile: Profile;
-    enteredSecret: string;
-  } {
-    const existing = optionsArg.existing;
-    const enteredSecret = connectState.secret.replace(/[\r\n]+$/, '');
-    if (enteredSecret.length > 0 && /[\r\n\0]/.test(enteredSecret)) {
-      throw new Error('Token secret must not contain newline or NUL characters');
-    }
-
-    let candidateProfile: Profile;
-    let transientHeaders: Record<string, string> | undefined;
-
-    if (connectState.authMethod === 'none') {
-      candidateProfile = {
-        kind: connectState.kind,
-        baseUrl: optionsArg.baseUrl,
-        ...(existing?.description ? { description: existing.description } : {}),
-        tokenRef: { kind: 'none' },
-        ...(existing?.headers ? { headers: { ...existing.headers } } : {}),
-        ...(existing?.sshTunnel ? { sshTunnel: { ...existing.sshTunnel } } : {}),
-      };
-    } else if (connectState.authMethod === 'pair-code') {
-      // Never consume single-use pairing code in helper; preserve existing ref if any for Test.
-      const fallbackRef: AuthRef = existing?.tokenRef
-        ? { ...existing.tokenRef }
-        : { kind: 'none' };
-      candidateProfile = {
-        kind: connectState.kind,
-        baseUrl: optionsArg.baseUrl,
-        ...(existing?.description ? { description: existing.description } : {}),
-        tokenRef: fallbackRef,
-        ...(existing?.headers ? { headers: { ...existing.headers } } : {}),
-        ...(existing?.sshTunnel ? { sshTunnel: { ...existing.sshTunnel } } : {}),
-      };
-    } else if (optionsArg.allowEnteredSecret && enteredSecret.trim().length > 0) {
-      const username = existing?.tokenRef?.username ?? 'opencode';
-      transientHeaders = {
-        Authorization: buildTransientAuthHeader(
-          connectState.authMethod,
-          enteredSecret,
-          username,
-        ),
-      };
-      candidateProfile = {
-        kind: connectState.kind,
-        baseUrl: optionsArg.baseUrl,
-        ...(existing?.description ? { description: existing.description } : {}),
-        tokenRef: { kind: 'none' },
-        ...(existing?.headers ? { headers: { ...existing.headers } } : {}),
-        ...(existing?.sshTunnel ? { sshTunnel: { ...existing.sshTunnel } } : {}),
-      };
-    } else if (
-      existing?.tokenRef &&
-      existing.tokenRef.kind === connectState.authMethod
-    ) {
-      candidateProfile = {
-        kind: connectState.kind,
-        baseUrl: optionsArg.baseUrl,
-        ...(existing.description ? { description: existing.description } : {}),
-        tokenRef: { ...existing.tokenRef },
-        ...(existing.headers ? { headers: { ...existing.headers } } : {}),
-        ...(existing.sshTunnel ? { sshTunnel: { ...existing.sshTunnel } } : {}),
-      };
-    } else {
-      candidateProfile = buildProfileFromConnectState(connectState).profile;
-    }
-
-    const candidateClient = createOpenCardClient({
-      profile: candidateProfile,
-      env,
-      homeDir,
-      fetch: options.fetch,
-      makeClient: options.makeClient,
-      headers: transientHeaders,
-    });
-
-    return { client: candidateClient, profile: candidateProfile, enteredSecret };
+  function showServersList(selectedName?: string): void {
+    pairedToken = undefined;
+    connection = 'disconnected';
+    connectionError = undefined;
+    connectState = createConnectViewState(listProfiles(profilesConfig), selectedName);
+    view = 'servers';
+    tuiConnectPrevLines = undefined;
+    renderer.invalidate();
+    render();
   }
 
-  async function testConnectCandidate(): Promise<void> {
-    connectState = {
-      ...connectState,
-      busy: true,
-      errorMessage: undefined,
-      statusMessage: undefined,
-    };
-    connection = 'connecting';
+  function activateConnectedClient(
+    nextClient: OpenCardClient,
+    name: string,
+    profile: Profile,
+    serverVerLabel: string | undefined,
+  ): Promise<void> {
+    pairedToken = undefined;
+    activeClient = nextClient;
+    activeProfileName = name;
+    activeProfileTarget = profile.baseUrl;
+    serverInfoLabel = serverVerLabel;
+    connection = 'connected';
     connectionError = undefined;
+    connectState = createConnectViewState(listProfiles(profilesConfig), name);
+    sessionsData = [];
+    sessionSelectedIndex = 0;
+    sessionScrollOffset = 0;
+    sessionsLoading = true;
+    sessionsError = undefined;
+    modelsData = [];
+    defaultModel = null;
+    agentsData = [];
+    view = 'sessions';
+    tuiConnectPrevLines = undefined;
+    renderer.invalidate();
     render();
+    return loadInitialServerData(nextClient);
+  }
 
+  function markProfileUsed(name: string): void {
+    const profile = profilesConfig.profiles[name];
+    // Only stamp configs that already live on disk; never create profiles.json as a side effect.
+    if (!profile || !fs.existsSync(resolvedProfilesPath)) return;
     try {
-      const { name, baseUrl } = validateConnectInputs(connectState);
-      const existing = !connectState.isNewProfile
-        ? connectState.profiles[connectState.selectedProfileIndex]?.profile
-        : undefined;
-      const { client: testClient } = buildCandidateClientForConnect({
-        baseUrl,
-        existing,
-        allowEnteredSecret: true,
+      const nextConfig = upsertProfile(profilesConfig, name, {
+        ...profile,
+        lastUsedAt: new Date().toISOString(),
       });
-      const info = await testClient.server.info();
-      if (stopped || view !== 'connect') return;
-
-      const ver = info?.version ? `v${info.version}` : 'ok';
-      serverInfoLabel = ver;
-      connection = 'connected';
-      connectionError = undefined;
-      connectState = {
-        ...connectState,
-        busy: false,
-        errorMessage: undefined,
-        statusMessage:
-          connectState.authMethod === 'pair-code'
-            ? `Reachable (${ver}); pair code not consumed`
-            : `Connected ${ver} (${name})`,
-      };
-      render();
-    } catch (err) {
-      if (stopped || view !== 'connect') return;
-      const msg = getErrorMessage(err);
-      connection = 'error';
-      connectionError = msg;
-      connectState = {
-        ...connectState,
-        busy: false,
-        errorMessage: msg,
-        statusMessage: undefined,
-      };
-      render();
+      saveProfiles(nextConfig, { path: resolvedProfilesPath, env, cwd });
+      profilesConfig = nextConfig;
+    } catch {
+      // lastUsedAt is cosmetic; a read-only profiles.json must not block connecting.
     }
   }
 
-  async function executeConnectAndSave(): Promise<void> {
-    connectState = {
-      ...connectState,
-      busy: true,
-      errorMessage: undefined,
-      statusMessage: undefined,
-    };
+  function setConnectBusy(statusMessage: string): void {
+    connectState = { ...connectState, busy: true, errorMessage: undefined, statusMessage };
     connection = 'connecting';
     connectionError = undefined;
     render();
-
-    try {
-      const { name, baseUrl } = validateConnectInputs(connectState);
-      const existing = !connectState.isNewProfile
-        ? connectState.profiles[connectState.selectedProfileIndex]?.profile
-        : undefined;
-      const enteredSecret = connectState.secret.replace(/[\r\n]+$/, '');
-      if (enteredSecret.length > 0 && /[\r\n\0]/.test(enteredSecret)) {
-        throw new Error('Token secret must not contain newline or NUL characters');
-      }
-
-      let savedProfile: Profile;
-      let nextClient: OpenCardClient;
-      let serverVerLabel: string | undefined;
-
-      if (connectState.authMethod === 'pair-code') {
-        const code = connectState.secret.trim();
-        if (!code) {
-          throw new Error('Pairing code is required');
-        }
-        const redeemed = await redeemPairingCode({
-          code,
-          baseUrl,
-          headers: existing?.headers,
-          fetch: options.fetch,
-          makeClient: options.makeClient,
-        });
-        const tokenFilePath = writeProfileTokenFile(name, redeemed.token, {
-          profilesPath: resolvedProfilesPath,
-          env,
-          cwd,
-          homeDir,
-        });
-        savedProfile = buildProfileFromConnectState(connectState, tokenFilePath).profile;
-        const nextConfig = upsertProfile(
-          profilesConfig,
-          name,
-          savedProfile,
-          profilesConfig.defaultProfile === undefined,
-        );
-        saveProfiles(nextConfig, { path: resolvedProfilesPath, env, cwd });
-        profilesConfig = nextConfig;
-        nextClient = createOpenCardClient({
-          profile: savedProfile,
-          env,
-          homeDir,
-          fetch: options.fetch,
-          makeClient: options.makeClient,
-        });
-        const info = await nextClient.server.info();
-        serverVerLabel = info?.version ? `v${info.version}` : undefined;
-      } else if (
-        (connectState.authMethod === 'basic' || connectState.authMethod === 'bearer') &&
-        enteredSecret.trim().length > 0
-      ) {
-        const { client: probeClient } = buildCandidateClientForConnect({
-          baseUrl,
-          existing,
-          allowEnteredSecret: true,
-        });
-        const info = await probeClient.server.info();
-        serverVerLabel = info?.version ? `v${info.version}` : undefined;
-        if (stopped || view !== 'connect') return;
-
-        const tokenFilePath = writeProfileTokenFile(name, enteredSecret, {
-          profilesPath: resolvedProfilesPath,
-          env,
-          cwd,
-          homeDir,
-        });
-        savedProfile = buildProfileFromConnectState(connectState, tokenFilePath).profile;
-        const nextConfig = upsertProfile(
-          profilesConfig,
-          name,
-          savedProfile,
-          profilesConfig.defaultProfile === undefined,
-        );
-        saveProfiles(nextConfig, { path: resolvedProfilesPath, env, cwd });
-        profilesConfig = nextConfig;
-        nextClient = createOpenCardClient({
-          profile: savedProfile,
-          env,
-          homeDir,
-          fetch: options.fetch,
-          makeClient: options.makeClient,
-        });
-      } else {
-        const { client: candidateClient, profile: candidateProfile } =
-          buildCandidateClientForConnect({
-            baseUrl,
-            existing,
-            allowEnteredSecret: false,
-          });
-        const info = await candidateClient.server.info();
-        serverVerLabel = info?.version ? `v${info.version}` : undefined;
-        if (stopped || view !== 'connect') return;
-
-        savedProfile = candidateProfile;
-        const nextConfig = upsertProfile(
-          profilesConfig,
-          name,
-          savedProfile,
-          profilesConfig.defaultProfile === undefined,
-        );
-        saveProfiles(nextConfig, { path: resolvedProfilesPath, env, cwd });
-        profilesConfig = nextConfig;
-        nextClient = candidateClient;
-      }
-
-      if (stopped || view !== 'connect') return;
-
-      activeClient = nextClient;
-      activeProfileName = name;
-      activeProfileTarget = savedProfile.baseUrl;
-      serverInfoLabel = serverVerLabel;
-      connection = 'connected';
-      connectionError = undefined;
-      connectState = createConnectViewState(listProfiles(profilesConfig), name);
-      sessionsData = [];
-      sessionSelectedIndex = 0;
-      sessionScrollOffset = 0;
-      sessionsLoading = true;
-      sessionsError = undefined;
-      modelsData = [];
-      defaultModel = null;
-      agentsData = [];
-      view = 'sessions';
-      tuiConnectPrevLines = undefined;
-      renderer.invalidate();
-      render();
-
-      await loadInitialServerData(nextClient);
-    } catch (err) {
-      if (stopped || view !== 'connect') return;
-      const msg = getErrorMessage(err);
-      connection = 'error';
-      connectionError = msg;
-      connectState = {
-        ...createConnectViewState(
-          listProfiles(profilesConfig),
-          connectState.isNewProfile ? undefined : connectState.profileName,
-        ),
-        ...connectState,
-        profiles: listProfiles(profilesConfig),
-        busy: false,
-        errorMessage: msg,
-        statusMessage: undefined,
-      };
-      render();
-    }
   }
 
-  function deleteSelectedProfile(): void {
-    if (connectState.isNewProfile) {
+  function failConnect(err: unknown, prefix?: string): void {
+    const msg = prefix ? `${prefix}: ${getErrorMessage(err)}` : getErrorMessage(err);
+    connection = 'error';
+    connectionError = msg;
+    connectState = { ...connectState, busy: false, errorMessage: msg, statusMessage: undefined };
+    render();
+  }
+
+  /** Connect to the saved profile at `index` from the servers list (or the boot countdown). */
+  async function connectSavedProfile(index: number): Promise<void> {
+    const summary = connectState.profiles[index];
+    if (!summary || view !== 'servers') return;
+    let resolved: boolean;
+    try {
+      resolved = resolveProfileAuth(summary.profile, env, homeDir).resolved;
+    } catch (err) {
+      failConnect(err, summary.name);
+      return;
+    }
+    if (!resolved) {
       connectState = {
-        ...connectState,
-        errorMessage: 'Cannot delete an unsaved profile',
-        statusMessage: undefined,
+        ...beginEditWizard(connectState, index),
+        errorMessage:
+          summary.profile.kind === 'opentunnel'
+            ? 'No saved token: pair again to connect'
+            : 'No saved credential: enter it to connect',
       };
+      view = 'connect';
+      tuiConnectPrevLines = undefined;
       render();
       return;
     }
-    const targetName =
-      connectState.profiles[connectState.selectedProfileIndex]?.name ??
-      connectState.profileName;
+
+    setConnectBusy(`Connecting to ${summary.name}…`);
     try {
-      const nextConfig = deleteProfile(profilesConfig, targetName);
+      const nextClient = createOpenCardClient({
+        profile: summary.profile,
+        env,
+        homeDir,
+        fetch: options.fetch,
+        makeClient: options.makeClient,
+      });
+      const info = await nextClient.server.info();
+      if (stopped || view !== 'servers') {
+        connectState = { ...connectState, busy: false };
+        return;
+      }
+      markProfileUsed(summary.name);
+      await activateConnectedClient(
+        nextClient,
+        summary.name,
+        summary.profile,
+        info?.version ? `v${info.version}` : undefined,
+      );
+    } catch (err) {
+      if (stopped || view !== 'servers') {
+        connectState = { ...connectState, busy: false };
+        return;
+      }
+      failConnect(err, summary.name);
+    }
+  }
+
+  /** Step 2 → 3: redeem/validate the credential, reach /api/info and list sessions. */
+  async function testConnectCandidate(): Promise<void> {
+    setConnectBusy(connectState.method === 'pair' ? 'Pairing…' : 'Testing…');
+    try {
+      const { baseUrl } = validateConnectInputs(connectState);
+      if ((connectState.method === 'ssh' || connectState.method === 'local') && !connectState.port) {
+        throw new Error('Enter the local port');
+      }
+      const existing = getEditedProfile(connectState);
+      const enteredSecret = connectState.secret.replace(/[\r\n]+$/, '');
+      if (/[\r\n\0]/.test(enteredSecret)) {
+        throw new Error('Token secret must not contain newline or NUL characters');
+      }
+
+      let profile: Profile;
+      let transientHeaders: Record<string, string> | undefined;
+      let credential: ConnectCheckResult['credential'];
+
+      if (connectState.method === 'pair') {
+        const code = enteredSecret.trim();
+        if (code) {
+          let token = pairedToken?.baseUrl === baseUrl && pairedToken.code === code
+            ? pairedToken.token
+            : undefined;
+          if (!token) {
+            const redeemed = await redeemPairingCode({
+              code,
+              baseUrl,
+              headers: existing?.headers,
+              fetch: options.fetch,
+              makeClient: options.makeClient,
+            });
+            token = redeemed.token;
+            pairedToken = { baseUrl, code, token };
+          }
+          transientHeaders = { Authorization: `Bearer ${token}` };
+          profile = { kind: kindForPairUrl(baseUrl), baseUrl, tokenRef: { kind: 'none' } };
+          credential = 'paired';
+        } else if (existing?.tokenRef && existing.tokenRef.kind !== 'none') {
+          profile = { ...existing, baseUrl };
+          credential = 'saved';
+        } else {
+          throw new Error('Enter the pairing code, or press Alt r to ask the server');
+        }
+      } else if (connectState.authMethod === 'none') {
+        profile = { kind: connectState.kind, baseUrl, tokenRef: { kind: 'none' } };
+        credential = 'none';
+      } else if (enteredSecret.trim().length > 0) {
+        const method = connectState.authMethod === 'basic' ? 'basic' : 'bearer';
+        transientHeaders = {
+          Authorization: buildTransientAuthHeader(
+            method,
+            enteredSecret,
+            existing?.tokenRef?.username ?? 'opencode',
+          ),
+        };
+        profile = { kind: connectState.kind, baseUrl, tokenRef: { kind: 'none' } };
+        credential = 'entered';
+      } else {
+        profile = buildProfileFromConnectState(connectState).profile;
+        if (!resolveProfileAuth(profile, env, homeDir).resolved) {
+          throw new Error(
+            `Enter the ${connectState.authMethod === 'basic' ? 'password' : 'token'}`,
+          );
+        }
+        credential = 'saved';
+      }
+
+      const probe = createOpenCardClient({
+        profile: { ...profile, ...(existing?.headers ? { headers: { ...existing.headers } } : {}) },
+        env,
+        homeDir,
+        fetch: options.fetch,
+        makeClient: options.makeClient,
+        headers: transientHeaders,
+      });
+      const info = await probe.server.info();
+      let sessionsFound: number | undefined;
+      let sessionsError: string | undefined;
+      try {
+        sessionsFound = (await probe.session.list()).data.length;
+      } catch (err) {
+        sessionsError = getErrorMessage(err);
+      }
+      if (stopped || view !== 'connect') return;
+
+      const serverVersion = info?.version ? `v${info.version}` : undefined;
+      serverInfoLabel = serverVersion;
+      connection = 'disconnected';
+      connectionError = undefined;
+      connectState = enterTestStep(connectState, {
+        ...(serverVersion ? { serverVersion } : {}),
+        credential,
+        ...(sessionsFound !== undefined ? { sessionsFound } : {}),
+        ...(sessionsError !== undefined ? { sessionsError } : {}),
+      });
+      render();
+    } catch (err) {
+      if (stopped || view !== 'connect') return;
+      failConnect(err);
+    }
+  }
+
+  /** Alt r on the pairing step: ask the server for a code (POST /api/pair) and redeem it. */
+  async function requestPairCode(): Promise<void> {
+    setConnectBusy('Asking server for a code…');
+    try {
+      const { baseUrl } = validateConnectInputs(connectState);
+      const existing = getEditedProfile(connectState);
+      const paired = await pairAndConnect({
+        baseUrl,
+        headers: existing?.headers,
+        fetch: options.fetch,
+        makeClient: options.makeClient,
+      });
+      if (stopped || view !== 'connect') return;
+      pairedToken = { baseUrl, code: paired.code, token: paired.token };
+      connectState = {
+        ...connectState,
+        busy: false,
+        baseUrl,
+        baseUrlCursor: baseUrl.length,
+        secret: paired.code,
+        secretCursor: paired.code.length,
+      };
+    } catch (err) {
+      if (stopped || view !== 'connect') return;
+      failConnect(err, 'Server refused to pair (run `opencode pair` on the host)');
+      return;
+    }
+    await testConnectCandidate();
+  }
+
+  /** Step 3 ⏎: persist credential (0600) + secret-free profile, then open it. */
+  async function executeConnectAndSave(): Promise<void> {
+    setConnectBusy('Saving…');
+    try {
+      const { name, baseUrl } = validateConnectInputs(connectState);
+      const editingName = connectState.editingName;
+      if (name !== editingName && name in profilesConfig.profiles) {
+        throw new Error(`A server named "${name}" already exists`);
+      }
+
+      const credential = connectState.check?.credential;
+      const secret =
+        credential === 'paired'
+          ? pairedToken?.token
+          : credential === 'entered'
+            ? connectState.secret.replace(/[\r\n]+$/, '')
+            : undefined;
+      if (credential === 'paired' && !secret) {
+        throw new Error('Pairing expired: go back and pair again');
+      }
+      const tokenFilePath = secret
+        ? defaultTokenFilePath(name, resolvedProfilesPath, env, cwd, homeDir)
+        : undefined;
+
+      const built = buildProfileFromConnectState(
+        { ...connectState, baseUrl },
+        tokenFilePath,
+      );
+      const savedProfile: Profile = { ...built.profile, lastUsedAt: new Date().toISOString() };
+      let nextConfig = upsertProfile(
+        profilesConfig,
+        name,
+        savedProfile,
+        profilesConfig.defaultProfile === undefined,
+      );
+      const renamedFrom =
+        editingName && editingName !== name ? nextConfig.profiles[editingName] : undefined;
+      if (editingName && renamedFrom) {
+        const wasDefault = nextConfig.defaultProfile === editingName;
+        nextConfig = deleteProfile(nextConfig, editingName);
+        if (wasDefault) nextConfig = { ...nextConfig, defaultProfile: name };
+      }
+      const bootName = connectState.openOnBoot
+        ? name
+        : nextConfig.openOnBoot === name
+          ? undefined
+          : nextConfig.openOnBoot;
+      nextConfig = setOpenOnBoot(nextConfig, bootName);
+
+      // Validate everything first so a failed save never leaves an unreferenced secret behind.
+      const tokenPreexisted = tokenFilePath ? fs.existsSync(tokenFilePath) : true;
+      if (secret) {
+        writeProfileTokenFile(name, secret, {
+          profilesPath: resolvedProfilesPath,
+          env,
+          cwd,
+          homeDir,
+        });
+      }
+      try {
+        saveProfiles(nextConfig, { path: resolvedProfilesPath, env, cwd });
+      } catch (err) {
+        if (tokenFilePath && !tokenPreexisted) fs.rmSync(tokenFilePath, { force: true });
+        throw err;
+      }
+      profilesConfig = nextConfig;
+      removeOwnedTokenFile(renamedFrom, nextConfig);
+
+      const nextClient = createOpenCardClient({
+        profile: savedProfile,
+        env,
+        homeDir,
+        fetch: options.fetch,
+        makeClient: options.makeClient,
+      });
+      if (stopped || view !== 'connect') return;
+      await activateConnectedClient(
+        nextClient,
+        name,
+        savedProfile,
+        connectState.check?.serverVersion,
+      );
+    } catch (err) {
+      if (stopped || view !== 'connect') return;
+      failConnect(err);
+    }
+  }
+
+  /** Remove the profile's token file when it lives in our tokens/ dir and nothing else uses it. */
+  function removeOwnedTokenFile(profile: Profile | undefined, remaining: ProfilesConfig): void {
+    const file = profile?.tokenRef?.file;
+    if (!file) return;
+    const tokensDir = path.join(path.dirname(resolvedProfilesPath), TOKENS_DIR_NAME);
+    const resolved = path.resolve(
+      cwd,
+      file.startsWith('~/') ? path.join(homeDir, file.slice(2)) : file,
+    );
+    if (path.dirname(resolved) !== tokensDir) return;
+    const shared = Object.values(remaining.profiles).some((p) => p.tokenRef?.file === file);
+    if (shared) return;
+    fs.rmSync(resolved, { force: true });
+  }
+
+  function deleteSelectedProfile(): void {
+    const target = connectState.profiles[connectState.selectedProfileIndex];
+    if (!target) return;
+    try {
+      const nextConfig = deleteProfile(profilesConfig, target.name);
       saveProfiles(nextConfig, { path: resolvedProfilesPath, env, cwd });
       profilesConfig = nextConfig;
+      removeOwnedTokenFile(target.profile, nextConfig);
       connectState = {
         ...createConnectViewState(listProfiles(profilesConfig)),
-        statusMessage: `Deleted "${targetName}"`,
+        statusMessage: `Deleted ${target.name}`,
       };
+      connection = 'disconnected';
       connectionError = undefined;
     } catch (err) {
       connectState = {
@@ -1936,46 +2077,109 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     render();
   }
 
-  async function handleConnectAction(action: KeyAction): Promise<void> {
+  function cancelAutoOpen(): void {
+    if (autoOpenTimer !== undefined) {
+      clearTimeout(autoOpenTimer);
+      autoOpenTimer = undefined;
+    }
+    if (autoOpenTicker !== undefined) {
+      clearInterval(autoOpenTicker);
+      autoOpenTicker = undefined;
+    }
+    if (connectState.autoOpen) {
+      connectState = { ...connectState, autoOpen: undefined };
+    }
+  }
+
+  function startAutoOpen(delayMs: number): void {
+    const target = getAutoOpenProfile(profilesConfig, env, homeDir);
+    const index = target
+      ? connectState.profiles.findIndex((p) => p.name === target.name)
+      : -1;
+    if (!target || index < 0) return;
+    connectState = {
+      ...connectState,
+      selectedProfileIndex: index,
+      autoOpen: { name: target.name, startedAt: Date.now(), durationMs: delayMs },
+    };
+    autoOpenTicker = setInterval(() => {
+      if (!stopped) render();
+    }, AUTO_OPEN_TICK_MS);
+    autoOpenTimer = setTimeout(() => {
+      autoOpenTimer = undefined;
+      if (stopped || !connectState.autoOpen) return;
+      cancelAutoOpen();
+      // A key queued before the timer fired may have left the list; then stay put.
+      actionChain = actionChain.then(
+        () => connectSavedProfile(index),
+        () => connectSavedProfile(index),
+      );
+    }, delayMs);
+  }
+
+  async function handleServersAction(action: KeyAction): Promise<void> {
     if (connectState.busy) {
-      if (action.type === 'interrupt' && !activeClient) {
+      if (action.type === 'interrupt') await stop();
+      return;
+    }
+    const res = applyServersKeyAction(connectState, action);
+    if (res.state.errorMessage === undefined && connectState.errorMessage !== undefined) {
+      connection = 'disconnected';
+      connectionError = undefined;
+    }
+    connectState = res.state;
+    switch (res.command) {
+      case 'connect':
+        await connectSavedProfile(connectState.selectedProfileIndex);
+        return;
+      case 'add':
+        pairedToken = undefined;
+        connectState = beginAddWizard(connectState);
+        view = 'connect';
+        tuiConnectPrevLines = undefined;
+        break;
+      case 'edit':
+        pairedToken = undefined;
+        connectState = beginEditWizard(connectState, connectState.selectedProfileIndex);
+        view = 'connect';
+        tuiConnectPrevLines = undefined;
+        break;
+      case 'delete':
+        deleteSelectedProfile();
+        return;
+      case 'quit':
         await stop();
-      }
+        return;
+    }
+    render();
+  }
+
+  async function handleConnectAction(action: KeyAction): Promise<void> {
+    if (action.type === 'interrupt' && !activeClient) {
+      await stop();
+      return;
+    }
+    if (connectState.busy) {
       return;
     }
 
     const res = applyConnectKeyAction(connectState, action);
     connectState = res.state;
 
-    if (res.command === 'back') {
-      if (action.type === 'interrupt' && !activeClient) {
-        await stop();
+    switch (res.command) {
+      case 'cancel':
+        showServersList(connectState.editingName);
         return;
-      }
-      if (activeClient) {
-        view = 'sessions';
-        tuiConnectPrevLines = undefined;
-        renderer.invalidate();
-        render();
+      case 'probe':
+        await testConnectCandidate();
         return;
-      }
-      render();
-      return;
+      case 'request_pair':
+        await requestPairCode();
+        return;
+      case 'save':
+        await executeConnectAndSave();
+        return;
     }
-
-    if (res.command === 'test') {
-      await testConnectCandidate();
-      return;
-    }
-    if (res.command === 'connect') {
-      await executeConnectAndSave();
-      return;
-    }
-    if (res.command === 'delete') {
-      deleteSelectedProfile();
-      return;
-    }
-
     render();
   }
 
@@ -2620,6 +2824,14 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       return;
     }
 
+    if (connectState.autoOpen) {
+      // Any key keeps the list; only quit/Ctrl+C still act.
+      cancelAutoOpen();
+      if (action.type !== 'quit' && action.type !== 'interrupt') {
+        render();
+        return;
+      }
+    }
     if (action.type === 'quit') {
       await stop();
       return;
@@ -2637,6 +2849,9 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
 
     const context = getGuiKeyContext(getState());
     switch (context) {
+      case 'servers':
+        await handleServersAction(action);
+        return;
       case 'connect':
         await handleConnectAction(action);
         return;
@@ -2794,21 +3009,24 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         void pollDisplayEvents();
       }, intervalMs);
     }
+    if (view === 'servers' && !activeClient && options.autoOpenDelayMs !== undefined) {
+      startAutoOpen(options.autoOpenDelayMs);
+    }
     render();
 
-    if (view === 'connect' || !activeClient) {
+    if (isConnectView(view) || !activeClient) {
       return;
     }
 
     const startClient = activeClient;
     try {
       const info = await startClient.server.info();
-      if (stopped || view === 'connect' || activeClient !== startClient) return;
+      if (stopped || isConnectView(view) || activeClient !== startClient) return;
       serverInfoLabel = info?.version ? `v${info.version}` : undefined;
       connection = 'connected';
       connectionError = undefined;
     } catch (err) {
-      if (stopped || view === 'connect' || activeClient !== startClient) return;
+      if (stopped || isConnectView(view) || activeClient !== startClient) return;
       const message = getErrorMessage(err);
       if (options.fallbackToConnectOnError) {
         await switchToConnect(message);
@@ -2829,6 +3047,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     if (stopped) return;
     stopped = true;
     clearEscTimer();
+    cancelAutoOpen();
     if (pollTimer !== undefined) {
       clearInterval(pollTimer);
       pollTimer = undefined;
@@ -2895,7 +3114,8 @@ export async function runCli(
   let app: OpenCardApp;
   if (!shouldAutoConnect) {
     app = createOpenCardApp({
-      initialView: 'connect',
+      initialView: 'servers',
+      autoOpenDelayMs: AUTO_OPEN_DELAY_MS,
       profilesConfig: config,
       profilesPath: resolvedProfilesPath,
       env,
@@ -2952,7 +3172,7 @@ export async function runCli(
       });
     } catch (err) {
       app = createOpenCardApp({
-        initialView: 'connect',
+        initialView: 'servers',
         profileName: args.profile,
         initialConnectError: getErrorMessage(err),
         profilesConfig: config,
