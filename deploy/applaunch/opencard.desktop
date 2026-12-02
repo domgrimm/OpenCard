@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OpenCard
+Comment=Pocket client for OpenCode coding agents
+Exec=/usr/bin/opencard
+Icon=share/images/opencard.png
+Terminal=false
+Categories=Development;
+StartupNotify=false

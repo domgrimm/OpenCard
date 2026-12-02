@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Build the CardputerZero launcher package: dist/opencard_<version>-<rev>_arm64.deb
+# Needs only bun, tar and ar (no dpkg-deb), so it runs on any Linux or macOS host.
+#
+#   scripts/package-deb.sh                  # cross-compile for arm64 and package
+#   BINARY=./opencard scripts/package-deb.sh  # package a binary you already built
+#   REVISION=2 MAINTAINER="Name <you@example.com>" scripts/package-deb.sh
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+PACKAGE=opencard
+ARCH=arm64
+VERSION="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' app-builder.json | head -n1)"
+REVISION="${REVISION:-1}"
+DEB_VERSION="${VERSION}-${REVISION}"
+[[ -n "$VERSION" ]] || { echo "package-deb: no version in app-builder.json" >&2; exit 1; }
+
+# The Store reads the maintainer from the package; default to your git identity.
+MAINTAINER="${MAINTAINER:-$(git config user.name) <$(git config user.email)>}"
+
+BUILD="$ROOT/build/deb"
+STAGE="$BUILD/root"
+OUT="$ROOT/dist/${PACKAGE}_${DEB_VERSION}_${ARCH}.deb"
+rm -rf "$BUILD"
+mkdir -p "$STAGE/DEBIAN" "$STAGE/usr/bin" "$STAGE/usr/share/APPLaunch/applications" \
+  "$STAGE/usr/share/APPLaunch/share/images" "$STAGE/usr/share/doc/$PACKAGE" "$ROOT/dist"
+
+if [[ -n "${BINARY:-}" ]]; then
+  install -m 0755 "$BINARY" "$STAGE/usr/bin/$PACKAGE"
+else
+  bun build --compile --target=bun-linux-arm64 --outfile "$STAGE/usr/bin/$PACKAGE" src/main.ts
+  chmod 0755 "$STAGE/usr/bin/$PACKAGE"
+fi
+
+install -m 0644 deploy/applaunch/opencard.desktop "$STAGE/usr/share/APPLaunch/applications/$PACKAGE.desktop"
+install -m 0644 deploy/applaunch/images/opencard.png deploy/applaunch/images/opencard_100.png \
+  deploy/applaunch/images/opencard_80.png "$STAGE/usr/share/APPLaunch/share/images/"
+install -m 0644 README.md profiles.example.json "$STAGE/usr/share/doc/$PACKAGE/"
+
+INSTALLED_KB="$(du -sk --exclude=DEBIAN "$STAGE" | cut -f1)"
+cat > "$STAGE/DEBIAN/control" <<EOF
+Package: $PACKAGE
+Version: $DEB_VERSION
+Architecture: $ARCH
+Maintainer: $MAINTAINER
+Installed-Size: $INSTALLED_KB
+Section: devel
+Priority: optional
+Description: Pocket client for OpenCode coding agents
+ OpenCard draws a keyboard-driven 320x170 UI on the CardputerZero and drives
+ an OpenCode server over HTTP: projects, sessions, streaming chat, and
+ permission prompts. The agent runs on the server, not on the device.
+EOF
+
+cat > "$STAGE/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+echo "OpenCard installed. If it is not on the home screen yet: systemctl --user restart APPLaunch.service"
+exit 0
+EOF
+chmod 0755 "$STAGE/DEBIAN/postinst"
+
+(cd "$STAGE" && find usr -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
+
+TAR_OPTS=(--owner=0 --group=0 --numeric-owner --sort=name --mtime=@0)
+tar "${TAR_OPTS[@]}" -czf "$BUILD/control.tar.gz" -C "$STAGE/DEBIAN" .
+tar "${TAR_OPTS[@]}" -czf "$BUILD/data.tar.gz" -C "$STAGE" --exclude=./DEBIAN .
+printf '2.0\n' > "$BUILD/debian-binary"
+
+# Member order matters: debian-binary, control, data.
+rm -f "$OUT"
+(cd "$BUILD" && ar rcD "$OUT" debian-binary control.tar.gz data.tar.gz)
+echo "$OUT"

@@ -115,7 +115,7 @@ export function detectDisplayKind(
   }
 
   if (
-    Boolean(env.OPENCARD_FBDEV?.trim()) ||
+    FBDEV_ENV_VARS.some((key) => Boolean(env[key]?.trim())) ||
     existsSync('/dev/fb0') ||
     existsSync('/dev/fb1')
   ) {
@@ -145,6 +145,18 @@ function readSysfsText(
   return undefined;
 }
 
+/** Env vars naming the framebuffer, in priority order (ours, then the launcher's and LVGL's). */
+const FBDEV_ENV_VARS = ['OPENCARD_FBDEV', 'APPLAUNCH_LINUX_FBDEV_DEVICE', 'LV_LINUX_FBDEV_DEVICE'] as const;
+
+/** The LCD panel's node from `/proc/fb` lines like `1 fb_st7789v`, as other launcher apps find it. */
+export function findPanelFramebuffer(procFb: string): string | undefined {
+  for (const line of procFb.split('\n')) {
+    const m = /^\s*(\d+)\s+(.*)$/.exec(line);
+    if (m && /st7789|panel|lcd/i.test(m[2]!)) return `/dev/fb${m[1]}`;
+  }
+  return undefined;
+}
+
 function resolveFbdevDevicePath(
   explicitPath: string | undefined,
   env: Record<string, string | undefined>,
@@ -153,9 +165,21 @@ function resolveFbdevDevicePath(
   if (fromOpt) {
     return fromOpt;
   }
-  const fromEnv = env.OPENCARD_FBDEV?.trim();
-  if (fromEnv) {
-    return fromEnv;
+  for (const key of FBDEV_ENV_VARS) {
+    const fromEnv = env[key]?.trim();
+    if (fromEnv) {
+      return fromEnv;
+    }
+  }
+  let procFb: string | undefined;
+  try {
+    procFb = fs.readFileSync('/proc/fb', 'utf8');
+  } catch {
+    procFb = undefined;
+  }
+  const panel = procFb ? findPanelFramebuffer(procFb) : undefined;
+  if (panel && fs.existsSync(panel)) {
+    return panel;
   }
   if (fs.existsSync('/dev/fb0')) {
     return '/dev/fb0';
@@ -164,7 +188,7 @@ function resolveFbdevDevicePath(
     return '/dev/fb1';
   }
   throw new Error(
-    'No framebuffer device found (checked OPENCARD_FBDEV, /dev/fb0, /dev/fb1)',
+    'No framebuffer device found (checked OPENCARD_FBDEV, APPLAUNCH_LINUX_FBDEV_DEVICE, /proc/fb, /dev/fb0, /dev/fb1)',
   );
 }
 

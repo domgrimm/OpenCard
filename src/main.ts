@@ -37,6 +37,11 @@ import {
   type DisplayMode,
   type ResolvedDisplayMode,
 } from './gui/backend.ts';
+import {
+  createEvdevKeyboard,
+  resolveKeyboardDevice,
+  type KeyboardSource,
+} from './gui/evdev.ts';
 import { getGuiKeyContext, renderGuiFrame } from './gui/renderer.ts';
 import type {
   ConnectCheckResult,
@@ -72,6 +77,7 @@ import {
 import {
   DEFAULT_ESC_TIMEOUT_MS,
   KeyParser,
+  resolveKeySequence,
   type KeyAction,
 } from './keymap.ts';
 import {
@@ -223,6 +229,8 @@ export interface OpenCardAppOptions {
   readonly autoOpenDelayMs?: number;
   /** Override the LAN paste bridge (tests bind to 127.0.0.1). */
   readonly startPasteBridge?: (options: PasteBridgeOptions) => PasteBridge;
+  /** Key source used instead of stdin (the built-in keyboard when started from the launcher). */
+  readonly keyboard?: KeyboardSource;
 }
 
 export interface OpenCardApp {
@@ -267,6 +275,23 @@ export interface RunCliDeps {
   readonly displayBackend?: DisplayBackend;
   readonly canvas?: PixelCanvas;
   readonly pollIntervalMs?: number;
+  /** Override keyboard selection; null forces stdin. */
+  readonly keyboard?: KeyboardSource | null;
+}
+
+/**
+ * Use the built-in keyboard (evdev) when drawing to the framebuffer without a
+ * terminal, as the launcher starts apps; `OPENCARD_INPUT=tty|evdev` overrides.
+ */
+export function shouldUseEvdevKeyboard(
+  env: EnvMap,
+  displayMode: DisplayMode | ResolvedDisplayMode,
+  stdinIsTty: boolean,
+): boolean {
+  const forced = env.OPENCARD_INPUT?.trim().toLowerCase();
+  if (forced === 'evdev') return true;
+  if (forced === 'tty') return false;
+  return displayMode === 'fb' && !stdinIsTty;
 }
 
 function getErrorMessage(err: unknown): string {
@@ -3544,13 +3569,31 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     if (listenersAttached) return;
     listenersAttached = true;
 
-    if (stdin.isTTY && typeof stdin.setRawMode === 'function') {
-      stdin.setRawMode(true);
-      rawModeEnabled = true;
+    if (options.keyboard) {
+      options.keyboard.start(
+        (sequence) => {
+          if (stopped) return;
+          void enqueueActions([resolveKeySequence(sequence, getGuiKeyContext(getState()))]);
+        },
+        (err) => {
+          if (stopped) return;
+          const denied = (err as { code?: string } | undefined)?.code === 'EACCES';
+          connectionError = denied
+            ? 'Keyboard: permission denied (add this user to the input group)'
+            : `Keyboard: ${getErrorMessage(err)}`;
+          render();
+        },
+      );
+    } else {
+      if (stdin.isTTY && typeof stdin.setRawMode === 'function') {
+        stdin.setRawMode(true);
+        rawModeEnabled = true;
+      }
+      stdin.resume?.();
+      stdin.on('data', onStdinData);
+      // Launcher-started runs have no stdin, so its end only quits when it is the key source.
+      stdin.on('end', onStdinEnd);
     }
-    stdin.resume?.();
-    stdin.on('data', onStdinData);
-    stdin.on('end', onStdinEnd);
     stdout.on?.('resize', onResize);
 
     if (signalTarget) {
@@ -3564,6 +3607,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     if (!listenersAttached) return;
     listenersAttached = false;
 
+    options.keyboard?.close();
     removeListener(stdin, 'data', onStdinData);
     removeListener(stdin, 'end', onStdinEnd);
     if (stdout.on) {
@@ -3714,6 +3758,16 @@ export async function runCli(
     overrideBackend: deps?.displayBackend,
   });
 
+  let keyboard: KeyboardSource | undefined = deps?.keyboard ?? undefined;
+  if (deps?.keyboard === undefined && shouldUseEvdevKeyboard(env, resolvedDisplay.mode, Boolean(stdin.isTTY))) {
+    const device = resolveKeyboardDevice({ env });
+    if (device) {
+      keyboard = createEvdevKeyboard(device);
+    } else {
+      stdout.write('opencard: no keyboard input device found (set OPENCARD_KEYDEV); reading stdin\n');
+    }
+  }
+
   const shouldAutoConnect = Boolean(
     args.profile || args.sessionID || args.pair || args.pairCode,
   );
@@ -3740,6 +3794,7 @@ export async function runCli(
       display: resolvedDisplay.mode,
       canvas: deps?.canvas,
       pollIntervalMs: deps?.pollIntervalMs,
+      keyboard,
     });
   } else {
     try {
@@ -3776,6 +3831,7 @@ export async function runCli(
         display: resolvedDisplay.mode,
         canvas: deps?.canvas,
         pollIntervalMs: deps?.pollIntervalMs,
+        keyboard,
       });
     } catch (err) {
       app = createOpenCardApp({
@@ -3799,6 +3855,7 @@ export async function runCli(
         display: resolvedDisplay.mode,
         canvas: deps?.canvas,
         pollIntervalMs: deps?.pollIntervalMs,
+        keyboard,
       });
     }
   }
@@ -3830,15 +3887,12 @@ function isMainModule(): boolean {
 }
 
 if (isMainModule()) {
+  // Exit explicitly: a pending read on the keyboard device would otherwise keep the process alive until the next key.
   runCli().then(
-    (code) => {
-      if (code !== 0) {
-        process.exitCode = code;
-      }
-    },
+    (code) => process.exit(code),
     (err) => {
       process.stderr.write(`opencard: ${getErrorMessage(err)}\n`);
-      process.exitCode = 1;
+      process.exit(1);
     },
   );
 }

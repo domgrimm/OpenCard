@@ -173,10 +173,15 @@ export function resolveProfilesPath(
   env: EnvMap = process.env,
   cwd: string = process.cwd(),
   homeDir: string = os.homedir(),
+  exists: (target: string) => boolean = fs.existsSync,
 ): string {
   const candidate = customPath?.trim() || env[PROFILES_ENV_VAR]?.trim();
   if (!candidate) {
-    return path.resolve(cwd, PROFILES_FILE_NAME);
+    const legacy = path.resolve(cwd, PROFILES_FILE_NAME);
+    // Earlier versions kept profiles.json in the working folder; keep using one that exists.
+    if (exists(legacy)) return legacy;
+    const configHome = env.XDG_CONFIG_HOME?.trim() || path.join(homeDir, ".config");
+    return path.join(configHome, "opencard", PROFILES_FILE_NAME);
   }
   return path.resolve(cwd, expandHome(candidate, homeDir));
 }

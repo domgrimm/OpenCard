@@ -1,0 +1,34 @@
+{
+  "package_name": "opencard",
+  "version": "0.1.0",
+  "app_name": "OpenCard",
+  "bin_name": "opencard",
+  "description": "Pocket client for OpenCode coding agents",
+  "store": {
+    "summary": "Chat with, approve and steer OpenCode coding agents from your pocket",
+    "description": "OpenCard connects to an OpenCode server on your computer, devbox or Tailscale network and gives you its projects, sessions and chats on the Cardputer: stream replies, switch model or agent, and allow or reject tool permissions as they come in. Pair with the link from `opencode pair` (no password), or paste it from your phone. The agent runs on the server; OpenCard only shows and steers it.",
+    "categories": ["Development", "AI"],
+    "screenshots": [
+      "deploy/store/screenshots/4-projects.png",
+      "deploy/store/screenshots/5-sessions.png",
+      "deploy/store/screenshots/6-chat.png",
+      "deploy/store/screenshots/7-permission.png",
+      "deploy/store/screenshots/2-pairing.png",
+      "deploy/store/screenshots/1-servers.png"
+    ],
+    "icon": "deploy/applaunch/images/opencard.png",
+    "license": "TODO",
+    "source_repo": "https://github.com/domgrimm/OpenCard",
+    "author": { "github": "domgrimm", "display_name": "Dom" },
+    "share_code": "OPCD",
+    "permissions": {
+      "camera": false,
+      "microphone": false,
+      "imu": false,
+      "network": true,
+      "additional_hardware": false,
+      "background_service": false,
+      "external_display": false
+    }
+  }
+}

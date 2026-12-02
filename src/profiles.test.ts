@@ -102,7 +102,17 @@ describe("profiles", () => {
       resolveProfilesPath(undefined, { OPENCARD_PROFILES: "alt/profiles.json" }, "/work"),
       "/work/alt/profiles.json",
     );
-    assert.equal(resolveProfilesPath(undefined, {}, "/work"), "/work/profiles.json");
+    const none = () => false;
+    assert.equal(resolveProfilesPath(undefined, {}, "/work", "/home/me", none), "/home/me/.config/opencard/profiles.json");
+    assert.equal(
+      resolveProfilesPath(undefined, { XDG_CONFIG_HOME: "/cfg" }, "/work", "/home/me", none),
+      "/cfg/opencard/profiles.json",
+    );
+    assert.equal(
+      resolveProfilesPath(undefined, {}, "/work", "/home/me", (p) => p === "/work/profiles.json"),
+      "/work/profiles.json",
+      "an existing profiles.json in the working folder still wins",
+    );
   });
 
   it("saves profiles.json with 0o600 permissions and strips transient Authorization headers", () => {

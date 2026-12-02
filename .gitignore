@@ -4,6 +4,7 @@ tokens/
 *.token
 opencard.env
 dist/
+build/
 opencard
 *.log
 .DS_Store

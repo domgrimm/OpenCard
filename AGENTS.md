@@ -72,7 +72,8 @@ bun install
 bun run src/main.ts                    # start GUI login/auto display (--display auto|fb|sdl|tui)
 bun run src/main.ts --profile <name>   # connect directly against a saved profile
 bun test                               # unit tests (reconnect/resync, gui, profiles, keymap, etc.)
-bun build --compile --outfile opencard src/main.ts   # single aarch64 binary
+bun build --compile --outfile opencard src/main.ts   # single binary
+scripts/package-deb.sh                 # arm64 .deb for the CardputerZero launcher (APPLaunch)
 ```
 
 There is no real device in CI. The pixel GUI supports an in-memory backend and

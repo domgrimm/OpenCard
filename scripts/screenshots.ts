@@ -1,70 +1,21 @@
 /**
  * Render README screenshots through the real pixel renderer with fixed sample
- * data: `bun run scripts/screenshots.ts [outDir]` (default docs/screenshots).
- * Zero deps: PNGs are encoded with node:zlib.
+ * data: `bun run scripts/screenshots.ts [outDir] [scale]` (default docs/screenshots, 2x).
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import zlib from 'node:zlib';
 import type { PermissionRequest, SessionInfo } from '@opencode/client';
 import { createDefaultGuiState, renderGuiFrame } from '../src/gui/renderer.ts';
 import type { GuiState } from '../src/gui/types.ts';
 import { beginAddWizard, createConnectViewState } from '../src/gui/views/connect.ts';
 import type { ProfileSummary } from '../src/profiles.ts';
+import { encodePng } from './png.ts';
 
 const NOW = Date.UTC(2026, 11, 2, 15, 30);
 const MIN = 60_000;
-const SCALE = 2;
 const outDir = process.argv[2] ?? 'docs/screenshots';
-
-const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
-  let c = n;
-  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-  return c >>> 0;
-});
-
-function crc32(buf: Buffer): number {
-  let c = 0xffffffff;
-  for (const byte of buf) c = CRC_TABLE[(c ^ byte) & 0xff]! ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-function pngChunk(type: string, data: Buffer): Buffer {
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length);
-  const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
-  const crc = Buffer.alloc(4);
-  crc.writeUInt32BE(crc32(body));
-  return Buffer.concat([len, body, crc]);
-}
-
-/** Encode RGBA8888-packed pixels as an RGB PNG, nearest-neighbour scaled. */
-function encodePng(pixels: Uint32Array, width: number, height: number, scale: number): Buffer {
-  const w = width * scale;
-  const h = height * scale;
-  const stride = w * 3 + 1;
-  const raw = Buffer.alloc(stride * h);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const c = pixels[Math.floor(y / scale) * width + Math.floor(x / scale)]!;
-      const o = y * stride + 1 + x * 3;
-      raw[o] = c >>> 24;
-      raw[o + 1] = (c >>> 16) & 0xff;
-      raw[o + 2] = (c >>> 8) & 0xff;
-    }
-  }
-  const header = Buffer.alloc(13);
-  header.writeUInt32BE(w, 0);
-  header.writeUInt32BE(h, 4);
-  header[8] = 8;
-  header[9] = 2;
-  return Buffer.concat([
-    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-    pngChunk('IHDR', header),
-    pngChunk('IDAT', zlib.deflateSync(raw)),
-    pngChunk('IEND', Buffer.alloc(0)),
-  ]);
-}
+// README shots are 2x; the Store wants native 320x170 (`… deploy/store/screenshots 1`).
+const SCALE = Number(process.argv[3] ?? 2);
 
 function session(id: string, title: string, updatedAgo: number): SessionInfo {
   return {

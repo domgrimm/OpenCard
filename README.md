@@ -43,20 +43,32 @@ permissions and model calls all stay on the server.
 - [Bun](https://bun.sh) to build or run from source.
 - On the device: Debian / Raspberry Pi OS (aarch64).
 
-## Quick start
+## Install on the Cardputer
+
+OpenCard is a home-screen app: an arm64 `.deb` that adds an **OpenCard** icon to
+the stock launcher and reads the built-in keyboard directly.
+
+```sh
+scripts/package-deb.sh                 # cross-compiles and writes dist/opencard_<version>-1_arm64.deb
+scp dist/opencard_*_arm64.deb cardputer:
+ssh cardputer 'sudo dpkg -i opencard_*_arm64.deb && systemctl --user restart APPLaunch.service'
+```
+
+Open it from the home screen. `q` on the servers list (or a long Home press)
+returns to the launcher. Once it's in the official Store you'll be able to
+install it there instead; the listing lives in [`app-builder.json`](app-builder.json).
+
+Prefer a dedicated device that boots straight into OpenCard, without the
+launcher? `sudo deploy/install.sh --binary ./opencard --zram` installs a systemd
+unit that owns `tty1` instead.
+
+## Run from source
 
 ```sh
 bun install
 bun run src/main.ts                    # GUI: framebuffer on the device, SDL2 window on a desktop
 bun run src/main.ts --display tui      # terminal fallback
 bun run src/main.ts --profile devbox   # connect straight to a saved server
-```
-
-Build the single binary and install it on the Cardputer:
-
-```sh
-bun build --compile --outfile opencard src/main.ts
-sudo deploy/install.sh --binary ./opencard --zram   # binary, /etc/opencard, systemd unit, zram swap
 ```
 
 ## Connecting to a server
@@ -72,14 +84,16 @@ From the servers list press `+`, choose a method and follow the three steps
 | HTTPS reverse proxy | `https://…` and a bearer token. |
 | This device | Runs `opencode serve` locally (needs ~300 MB of the 512 MB). |
 
-Saved servers live in `profiles.json`, which holds only references to secrets.
-Passwords and pairing tokens go into `tokens/<name>.token` files (mode `0600`,
+Saved servers live in `~/.config/opencard/profiles.json` (or `--profiles` /
+`OPENCARD_PROFILES`), which holds only references to secrets. Passwords and
+pairing tokens go into `tokens/<name>.token` files beside it (mode `0600`,
 directory `0700`); see [`profiles.example.json`](profiles.example.json).
 
 ## Keys
 
 The Cardputer has no arrow keys. On screens without a text field, **f / x / z / c**
-work as **↑ / ↓ / ← / →**. `j` / `k` also move in lists, and `1`–`9` open a row.
+work as **↑ / ↓ / ← / →**, as in other launcher apps. `j` / `k` also move in lists,
+and `1`–`9` open a row.
 
 | Where | Keys |
 |---|---|
@@ -94,8 +108,17 @@ work as **↑ / ↓ / ← / →**. `j` / `k` also move in lists, and `1`–`9` o
 
 ```sh
 bun test                               # unit tests, no device needed
-bun run scripts/screenshots.ts         # regenerate docs/screenshots
+bun run scripts/screenshots.ts         # regenerate docs/screenshots (2x)
+bun run scripts/screenshots.ts deploy/store/screenshots 1   # Store screenshots (320x170)
+bun run scripts/icons.ts               # regenerate the launcher icons
+scripts/package-deb.sh                 # build the arm64 .deb
 ```
+
+Started from the launcher there is no terminal, so OpenCard finds the screen
+(`APPLAUNCH_LINUX_FBDEV_DEVICE`, then the panel in `/proc/fb`) and reads the
+keyboard from `/dev/input` (`APPLAUNCH_LINUX_KEYBOARD_DEVICE`, then a scan).
+Over SSH it keeps reading the terminal; `OPENCARD_INPUT=evdev|tty`,
+`OPENCARD_FBDEV` and `OPENCARD_KEYDEV` override the choices.
 
 The GUI has an in-memory backend, so every screen is testable without hardware.
 [`PLAN.md`](PLAN.md) explains the design and constraints, and
