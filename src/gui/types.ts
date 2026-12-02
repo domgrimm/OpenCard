@@ -77,7 +77,27 @@ export interface ConnectViewState {
   readonly autoOpen?: ConnectAutoOpen;
 }
 
-export type GuiView = 'servers' | 'connect' | 'sessions' | 'chat';
+export type GuiView = 'servers' | 'connect' | 'projects' | 'sessions' | 'chat';
+
+/** One row on the Projects screen (src/gui/views/projects.ts). */
+export interface ProjectListItem {
+  readonly id: string;
+  readonly name: string;
+  /** Project folder on the server. */
+  readonly directory: string;
+  readonly activeAt?: number;
+  /** Prompts waiting on you in this project; absent when not checked. */
+  readonly waiting?: number;
+}
+
+/** Projects screen state; `selectedIndex === items.length` is the "All sessions" row. */
+export interface ProjectsViewState {
+  readonly items: readonly ProjectListItem[];
+  readonly selectedIndex: number;
+  readonly scrollOffset: number;
+  readonly loading?: boolean;
+  readonly error?: string;
+}
 
 /** Payload received by the paste bridge, awaiting on-device confirmation. */
 export interface PasteReceived {
@@ -106,6 +126,7 @@ export interface GuiState {
   readonly profileName?: string;
   readonly serverInfoLabel?: string;
   readonly connect: ConnectViewState;
+  readonly projects?: ProjectsViewState;
   readonly sessions: SessionsViewState;
   readonly chat: ChatViewState;
   readonly picker: PickerState | null;

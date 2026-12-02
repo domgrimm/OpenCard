@@ -39,6 +39,7 @@ import {
 } from './views/permission.ts';
 import { renderHelpOverlay } from './views/help.ts';
 import { renderPasteView } from './views/paste.ts';
+import { renderProjectsView } from './views/projects.ts';
 import { renderServersView } from './views/servers.ts';
 import { renderSessionsView } from './views/sessions.ts';
 
@@ -125,6 +126,9 @@ export function getGuiKeyContext(state: GuiState): KeyContext {
   if (state.activeView === 'connect') {
     return state.connect.step === 1 ? 'connect_menu' : 'connect';
   }
+  if (state.activeView === 'projects') {
+    return 'projects';
+  }
   if (state.activeView === 'sessions') {
     // Picker context has no bare-letter bindings, so typed text reaches the filter.
     return state.sessions.filtering ? 'picker' : 'sessions';
@@ -151,6 +155,8 @@ export function renderGuiFrame(
     renderServersView(state, target, nowMs);
   } else if (state.activeView === 'connect') {
     renderConnectView(state, target);
+  } else if (state.activeView === 'projects') {
+    renderProjectsView(state, target, nowMs);
   } else if (state.activeView === 'sessions') {
     renderSessionsView(state, target, nowMs);
   } else {

@@ -381,6 +381,9 @@ export interface OpenCardClient {
   readonly agent: {
     list: (input?: AgentListInput, requestOptions?: RequestOptions) => Promise<AgentListOutput>;
   };
+  readonly project: {
+    list: OpenCodeClient["project"]["list"];
+  };
   readonly event: {
     subscribe: OpenCodeClient["event"]["subscribe"];
   };
@@ -512,6 +515,9 @@ export function createOpenCardClient(options: CreateOpenCardClientOptions): Open
     },
     agent: {
       list: (input, requestOptions) => raw.agent.list(input, requestOptions),
+    },
+    project: {
+      list: (input, requestOptions) => raw.project.list(input, requestOptions),
     },
     event: {
       subscribe: (subscribeOptions) => raw.event.subscribe(subscribeOptions),

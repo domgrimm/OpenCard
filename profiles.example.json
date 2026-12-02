@@ -33,8 +33,9 @@
       "baseUrl": "http://100.64.0.10:49374",
       "description": "Remote OpenCode server over Tailscale/WireGuard (default port 49374 or 4096)",
       "tokenRef": {
-        "kind": "bearer",
-        "env": "OPENCODE_TAILSCALE_TOKEN"
+        "kind": "basic",
+        "env": "OPENCODE_TAILSCALE_PASSWORD",
+        "username": "opencode"
       },
       "lastUsedAt": "2026-01-01T12:00:00.000Z"
     },

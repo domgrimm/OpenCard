@@ -12,6 +12,7 @@ export type KeyContext =
   /** Add-server wizard's method list: like `connect`, but no text field. */
   | 'connect_menu'
   | 'servers'
+  | 'projects'
   | 'chat'
   | 'permission'
   | 'form'
@@ -83,6 +84,7 @@ const NAV_CONTEXTS: readonly KeyContext[] = [
   'connect',
   'connect_menu',
   'servers',
+  'projects',
   'permission',
   'form',
   'form_choice',
@@ -97,9 +99,10 @@ const LIST_AND_PROMPT_CONTEXTS: readonly KeyContext[] = [
   'form_choice',
   'sessions',
   'servers',
+  'projects',
 ];
 
-const LIST_ONLY_CONTEXTS: readonly KeyContext[] = ['sessions', 'servers'];
+const LIST_ONLY_CONTEXTS: readonly KeyContext[] = ['sessions', 'servers', 'projects'];
 
 const INTERRUPT_ON_ESC_CONTEXTS: readonly KeyContext[] = [
   'chat',
@@ -112,6 +115,7 @@ const BACK_ON_ESC_CONTEXTS: readonly KeyContext[] = [
   'connect',
   'connect_menu',
   'servers',
+  'projects',
   'sessions',
   'picker',
   'paste',
@@ -121,6 +125,7 @@ const BACK_ON_ESC_CONTEXTS: readonly KeyContext[] = [
 // No arrow keys on the Cardputer: f/z/x/c act as ↑←↓→ wherever no text field needs letters.
 const LETTER_ARROW_CONTEXTS: readonly KeyContext[] = [
   'servers',
+  'projects',
   'sessions',
   'permission',
   'form_choice',
@@ -242,7 +247,7 @@ export const KEY_BINDINGS: readonly KeyBinding[] = [
   { sequence: '\x1bs', label: 'Alt+s', action: { type: 'session_list' } },
   { sequence: '\x13', label: 'Ctrl+S', action: { type: 'session_list' } },
   { sequence: '\x0e', label: 'Ctrl+N', action: { type: 'new_session' } },
-  { sequence: 'n', label: 'n', action: { type: 'new_session' }, contexts: ['sessions'] },
+  { sequence: 'n', label: 'n', action: { type: 'new_session' }, contexts: ['sessions', 'projects'] },
   { sequence: '\x1bm', label: 'Alt+m', action: { type: 'pick_model' } },
   { sequence: '\x10', label: 'Ctrl+P', action: { type: 'pick_model' } },
   { sequence: '\x1ba', label: 'Alt+a', action: { type: 'pick_agent' } },
@@ -251,10 +256,10 @@ export const KEY_BINDINGS: readonly KeyBinding[] = [
   { sequence: '\x04', label: 'Ctrl+D', action: { type: 'quit' } },
   { sequence: '\x1bq', label: 'Alt+q', action: { type: 'quit' } },
   { sequence: '\x11', label: 'Ctrl+Q', action: { type: 'quit' } },
-  { sequence: 'q', label: 'q', action: { type: 'quit' }, contexts: ['sessions', 'servers'] },
+  { sequence: 'q', label: 'q', action: { type: 'quit' }, contexts: ['sessions', 'servers', 'projects'] },
 
   // Redesign additions (help overlay, filters, server list, pairing, paste bridge)
-  { sequence: '?', label: '?', action: { type: 'help' }, contexts: ['sessions', 'servers'] },
+  { sequence: '?', label: '?', action: { type: 'help' }, contexts: ['sessions', 'servers', 'projects'] },
   { sequence: '\x1b?', label: 'Alt+?', action: { type: 'help' } },
   { sequence: '/', label: '/', action: { type: 'filter' }, contexts: ['sessions'] },
   { sequence: '+', label: '+', action: { type: 'add_item' }, contexts: ['servers'] },

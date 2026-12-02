@@ -1174,7 +1174,7 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
       await app.dispatchKeyAction({ type: 'submit' });
       await flushMicrotasks();
 
-      assert.equal(app.getState().view, 'sessions');
+      assert.equal(app.getState().view, 'projects', 'connecting lands on Projects');
       assert.equal(app.getState().profileName, 'workstation');
       assert.equal(app.getState().sessions.items.length, 1);
 
@@ -1199,7 +1199,7 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
       assert.equal(list.profiles[list.selectedProfileIndex]?.name, 'workstation');
       await app.dispatchKeyAction({ type: 'submit' });
       await flushMicrotasks();
-      assert.equal(app.getState().view, 'sessions');
+      assert.equal(app.getState().view, 'projects');
       assert.equal(
         spy.captured[spy.captured.length - 1]?.headers?.authorization,
         'Bearer bearer-secret-42',
@@ -1232,7 +1232,7 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
       await app.dispatchKeyAction({ type: 'submit' });
       await flushMicrotasks();
 
-      assert.equal(app.getState().view, 'sessions');
+      assert.equal(app.getState().view, 'projects');
       const localTokenFile = path.join(tokensDir, 'local.token');
       assert.equal(fs.statSync(localTokenFile).mode & 0o777, 0o600);
       assert.equal(fs.readFileSync(localTokenFile, 'utf8').trim(), 'local-pass-123');
@@ -1257,7 +1257,7 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
       await app.dispatchKeyAction({ type: 'input', text: 'pi' });
       await app.dispatchKeyAction({ type: 'submit' });
       await flushMicrotasks();
-      assert.equal(app.getState().view, 'sessions');
+      assert.equal(app.getState().view, 'projects');
       const renamed = loadProfiles({ path: profilesPath });
       assert.equal(renamed.profiles.local, undefined);
       assert.equal(renamed.defaultProfile, 'pi');
@@ -1349,7 +1349,7 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
 
       await app.dispatchKeyAction({ type: 'submit' });
       await flushMicrotasks();
-      assert.equal(app.getState().view, 'sessions');
+      assert.equal(app.getState().view, 'projects');
 
       const tokenFile = path.join(tmpDir, 'tokens', 'tunnel.token');
       assert.equal(fs.statSync(path.join(tmpDir, 'tokens')).mode & 0o777, 0o700);
@@ -1499,7 +1499,7 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
       assert.equal(app.getState().connect.autoOpen?.name, 'devbox');
       await new Promise((resolve) => setTimeout(resolve, 60));
       await flushMicrotasks();
-      assert.equal(app.getState().view, 'sessions');
+      assert.equal(app.getState().view, 'projects');
       assert.equal(app.getState().profileName, 'devbox');
       await app.stop();
       await app.done;
@@ -1545,6 +1545,11 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
       });
 
       await app.start();
+      assert.equal(app.getState().view, 'projects');
+      // ⏎ on Projects opens the highlighted row (here the only one, "All sessions").
+      mem.pushEvents({ type: 'submit' });
+      await app.pollDisplayEvents();
+      await flushMicrotasks();
       assert.equal(app.getState().view, 'sessions');
       const sessionsPixels = new Uint32Array(mem.lastPixels!);
 
@@ -1618,7 +1623,7 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
       assert.ok(mem.lastPpm !== null);
       assert.equal(mem.lastPpm.length > 0, true);
 
-      // Also verify 'back' from sessions returns to connect cleanly
+      // Esc walks back sessions -> projects -> servers
       const app2 = createOpenCardApp({
         client,
         profileName: 'local',
@@ -1631,7 +1636,11 @@ describe('native GUI, --display, in-app connect login, and switch_server', () =>
         attachProcessSignals: false,
       });
       await app2.start();
+      assert.equal(app2.getState().view, 'projects');
+      await app2.dispatchKeyAction({ type: 'submit' });
       assert.equal(app2.getState().view, 'sessions');
+      await app2.dispatchKeyAction({ type: 'back' });
+      assert.equal(app2.getState().view, 'projects');
       await app2.dispatchKeyAction({ type: 'back' });
       assert.equal(app2.getState().view, 'servers');
       await app2.stop();

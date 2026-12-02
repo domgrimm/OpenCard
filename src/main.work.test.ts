@@ -52,8 +52,16 @@ function model(providerID: string, modelID: string): ModelInfo {
   return { id: `${providerID}/${modelID}`, providerID, modelID, name: modelID, enabled: true } as unknown as ModelInfo;
 }
 
-function harness() {
-  const calls = { switchAgents: [] as string[], switchModels: [] as string[], retries: 0 };
+function harness(initialView: 'sessions' | 'projects' = 'sessions', dir: string | null = '/work') {
+  const calls = {
+    switchAgents: [] as string[],
+    switchModels: [] as string[],
+    retries: 0,
+    sessionLists: [] as unknown[],
+    pendingAt: [] as string[],
+    created: [] as unknown[],
+    syncedAt: [] as string[],
+  };
   const listeners = new Set<SessionSyncListener>();
   let syncState: SessionSyncState | undefined;
   const sessions = [session('s1', 'Alpha work'), session('s2', 'Beta fixes'), session('s3', 'Gamma')];
@@ -63,7 +71,14 @@ function harness() {
   const client = {
     server: { info: async () => ({ version: '2.4.3' }) },
     session: {
-      list: async () => ({ data: sessions, cursor: {} }),
+      list: async (input?: { project?: string }) => {
+        calls.sessionLists.push(input);
+        return { data: input?.project ? sessions.filter((s) => s.projectID === input.project) : sessions, cursor: {} };
+      },
+      create: async (input: unknown) => {
+        calls.created.push(input);
+        return session('s9', 'New');
+      },
       get: async ({ sessionID }: { sessionID: string }) => sessions.find((s) => s.id === sessionID)!,
       switchAgent: async ({ agent: a }: { agent: string }) => {
         calls.switchAgents.push(a);
@@ -72,14 +87,29 @@ function harness() {
         calls.switchModels.push(m.id);
       },
     },
-    permission: { request: { list: async () => ({ data: pending }) } },
+    permission: {
+      request: {
+        list: async ({ location }: { location: { directory: string } }) => {
+          calls.pendingAt.push(location.directory);
+          return { data: location.directory === '/work' ? pending : [] };
+        },
+      },
+    },
+    project: {
+      list: async () => [
+        { id: 'old', canonical: '/srv/old', time: { created: 1, updated: 1, active: 10 }, sandboxes: [] },
+        { id: 'p', name: 'Work', canonical: '/work', time: { created: 1, updated: 1, active: 50 }, sandboxes: [] },
+        { id: 'gone', canonical: '/srv/gone', time: { created: 1, updated: 1, active: 99, archived: 5 }, sandboxes: [] },
+      ],
+    },
     form: { list: async () => ({ data: [] }) },
     model: {
       list: async () => ({ data: [model('anthropic', 'claude-opus'), model('openai', 'gpt-5')] }),
       default: async () => ({ data: model('anthropic', 'claude-opus') }),
     },
     agent: { list: async () => ({ data: [agent('build'), agent('plan')] }) },
-    syncSession: (opts: { sessionID: string }): SessionSync => {
+    syncSession: (opts: { sessionID: string; location: { directory: string } }): SessionSync => {
+      calls.syncedAt.push(opts.location.directory);
       syncState = {
         sessionID: opts.sessionID,
         connectionPhase: 'connected',
@@ -111,11 +141,11 @@ function harness() {
   const app = createOpenCardApp({
     client,
     profileName: 'devbox',
-    initialView: 'sessions',
+    initialView,
     env: {},
     cwd: '/work',
     homeDir: '/home/me',
-    dir: '/work',
+    dir: dir ?? undefined,
     stdin: new Stdin(),
     stdout: new Stdout(),
     displayBackend: createMemoryBackend(),
@@ -136,7 +166,7 @@ describe('work screens: sessions, chat, picker, help handlers', () => {
     assert.equal(items[0]?.session.id, 's3');
     assert.equal(items[0]?.pendingKind, 'permission');
     assert.equal(items[0]?.pendingLabel, 'bash');
-    assert.equal(app.getState().sessions.directory, '/work');
+    assert.equal(app.getState().sessions.directory, 'All projects');
 
     await app.dispatchKeyAction({ type: 'filter' });
     assert.equal(app.getState().sessions.filtering, true);
@@ -250,5 +280,49 @@ describe('work screens: sessions, chat, picker, help handlers', () => {
     const again = mapSessionSyncToChatState({ ...sync, status: { type: 'busy' } }, retry, { nowMs: 9e12 });
     assert.equal(again.runStartedAt, 1_000_000_000);
     assert.equal(mapSessionSyncToChatState({ ...sync, status: { type: 'idle' } }, again).runStartedAt, undefined);
+  });
+
+  it('lists projects newest first, opens one with a server-side filter, and starts sessions in its folder', async () => {
+    const { app, calls } = harness('projects');
+    await app.start();
+    const projects = app.getState().projects!;
+    assert.deepEqual(projects.items.map((p) => [p.name, p.directory, p.waiting]), [
+      ['Work', '/work', 1],
+      ['old', '/srv/old', 0],
+    ], 'archived hidden, unnamed falls back to the folder name, waiting counted per folder');
+    assert.equal(app.getState().view, 'projects');
+
+    await app.dispatchKeyAction({ type: 'submit' });
+    assert.equal(app.getState().view, 'sessions');
+    assert.deepEqual(calls.sessionLists.at(-1), { project: 'p' });
+    assert.equal(app.getState().sessions.directory, 'Work');
+    assert.equal(calls.pendingAt.at(-1), '/work');
+
+    await app.dispatchKeyAction({ type: 'back' });
+    assert.equal(app.getState().view, 'projects');
+    await app.dispatchKeyAction({ type: 'nav_down' });
+    await app.dispatchKeyAction({ type: 'new_session' });
+    assert.deepEqual(calls.created.at(-1), { location: { directory: '/srv/old' } });
+    assert.equal(app.getState().view, 'chat');
+    assert.equal(calls.syncedAt.at(-1), '/work', 'a session syncs in its own folder');
+
+    await app.dispatchKeyAction({ type: 'session_list' });
+    await app.dispatchKeyAction({ type: 'back' });
+    await app.dispatchKeyAction({ type: 'nav_down' });
+    await app.dispatchKeyAction({ type: 'submit' });
+    assert.equal(calls.sessionLists.at(-1), undefined, 'All sessions row lists unfiltered');
+    assert.equal(app.getState().sessions.directory, 'All projects');
+    await app.stop();
+  });
+
+  it('without --dir, new sessions outside a project use the server default folder', async () => {
+    const { app, calls } = harness('projects', null);
+    await app.start();
+    await app.dispatchKeyAction({ type: 'nav_down' });
+    await app.dispatchKeyAction({ type: 'nav_down' });
+    assert.equal(app.getState().projects!.selectedIndex, 2, 'All sessions row');
+    await app.dispatchKeyAction({ type: 'new_session' });
+    assert.deepEqual(calls.created.at(-1), {}, 'no Cardputer path sent to the server');
+    await app.stop();
   });
 });

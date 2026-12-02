@@ -44,6 +44,7 @@ import type {
   GuiState,
   GuiView,
   PasteViewState,
+  ProjectListItem,
 } from './gui/types.ts';
 import { buildPasteReceived, formatPasteVisitor } from './gui/views/paste.ts';
 import { startPasteBridge, type PasteBridge, type PasteBridgeOptions } from './pastebridge.ts';
@@ -61,6 +62,7 @@ import {
   normalizeServerUrl,
 } from './gui/views/connect.ts';
 import { applyServersKeyAction, formatServerDetails } from './gui/views/servers.ts';
+import { PROJECTS_VISIBLE_ROWS, projectDisplayName } from './gui/views/projects.ts';
 import { PICKER_VISIBLE_ROWS } from './gui/views/chat.ts';
 import {
   SESSIONS_VISIBLE_ROWS,
@@ -293,11 +295,11 @@ export function formatHelpText(): string {
     '  --display <mode>      Display backend: auto|fb|sdl|tui|headless (env: OPENCARD_DISPLAY, default: auto)',
     '  --profile <name>      Profile name from profiles.json (env: OPENCARD_PROFILE)',
     '  --profiles <path>     Path to profiles.json (env: OPENCARD_PROFILES)',
-    '  --dir <path>          Working directory for new sessions (default: cwd)',
+    '  --dir <path>          Server folder for new sessions outside a project (default: the server\'s own)',
     '  --session <id>        Open an existing session directly',
     '  --pair-code <code>    Redeem a single-use pairing code',
     '  --pair                Request and redeem a new pairing code',
-    '  --token-file <path>   Token file (0600) to read or write redeemed bearer token',
+    '  --token-file <path>   Token file (0600) to read or write the redeemed pairing token',
     '  -h, --help            Show this help message',
     '',
   ].join('\n');
@@ -1292,7 +1294,8 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   const signalTarget: SignalTargetLike | undefined =
     options.signalTarget ?? (options.attachProcessSignals === false ? undefined : process);
   const escTimeoutMs = options.escTimeoutMs ?? DEFAULT_ESC_TIMEOUT_MS;
-  const workingDir = options.dir ?? cwd;
+  // The Cardputer's cwd means nothing on a remote server, so only an explicit --dir is sent.
+  const workingDir: string | undefined = options.dir;
   const resolvedProfilesPath = resolveProfilesPath(
     options.profilesPath,
     env,
@@ -1320,7 +1323,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
 
   let view: GuiView =
     options.initialView ??
-    (options.initialSessionID ? 'chat' : activeClient ? 'sessions' : 'servers');
+    (options.initialSessionID ? 'chat' : activeClient ? (displayBackend ? 'projects' : 'sessions') : 'servers');
   const isConnectView = (v: GuiView): boolean => v === 'connect' || v === 'servers';
   const keyParser = new KeyParser(view);
 
@@ -1356,6 +1359,15 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   let sessionScrollOffset = 0;
   let sessionsLoading = !isConnectView(view);
   let sessionsError: string | undefined;
+
+  // The Projects screen is pixel-display only; --display tui keeps the flat list (currentProject stays undefined).
+  let projectsData: ProjectListItem[] = [];
+  let projectsLoading = view === 'projects';
+  let projectsError: string | undefined;
+  let projectSelectedIndex = 0;
+  let projectScrollOffset = 0;
+  /** Project whose sessions are listed; undefined = all sessions. */
+  let currentProject: ProjectListItem | undefined;
 
   let modelsData: ModelInfo[] = [];
   let defaultModel: ModelInfo | null = null;
@@ -1468,13 +1480,26 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     return visible;
   }
 
-  // shortcut: pending lists are scoped to workingDir while session.list() is not; widen once the API lists pending across locations.
-  async function refreshPendingIndex(targetClient: OpenCardClient): Promise<void> {
-    const location = { location: { directory: workingDir } };
-    const [perms, forms] = await Promise.allSettled([
+  /** Server folder new sessions start in and pending prompts are listed for; undefined = server default. */
+  function scopeDirectory(): string | undefined {
+    return currentProject?.directory ?? workingDir;
+  }
+
+  function locationFor(directory: string | undefined): { location?: { directory: string } } {
+    return directory ? { location: { directory } } : {};
+  }
+
+  async function listPendingAt(targetClient: OpenCardClient, directory: string | undefined) {
+    const location = locationFor(directory);
+    return Promise.allSettled([
       Promise.resolve().then(() => targetClient.permission.request.list(location)),
       Promise.resolve().then(() => targetClient.form.list(location)),
     ]);
+  }
+
+  // shortcut: pending lists are per location, so only the current project's (or default folder's) prompts mark sessions; widen once the API lists pending across locations.
+  async function refreshPendingIndex(targetClient: OpenCardClient): Promise<void> {
+    const [perms, forms] = await listPendingAt(targetClient, scopeDirectory());
     if (stopped || activeClient !== targetClient) return;
     const next = new Map<string, { kind: 'permission' | 'form'; label: string; count: number }>();
     if (forms.status === 'fulfilled') {
@@ -1500,7 +1525,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   function getListBodyRows(): number {
     if (displayBackend) {
       if (pickerState) return PICKER_VISIBLE_ROWS;
-      return view === 'sessions' ? SESSIONS_VISIBLE_ROWS : 6;
+      return view === 'sessions' ? SESSIONS_VISIBLE_ROWS : view === 'projects' ? PROJECTS_VISIBLE_ROWS : 6;
     }
     return Math.max(1, renderer.getSize(options.terminalSize).rows - 2);
   }
@@ -1518,6 +1543,13 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       profileName: activeProfileName,
       ...(serverInfoLabel !== undefined ? { serverInfoLabel } : {}),
       connect: connectState,
+      projects: {
+        items: projectsData,
+        selectedIndex: projectSelectedIndex,
+        scrollOffset: projectScrollOffset,
+        loading: projectsLoading,
+        ...(projectsError !== undefined ? { error: projectsError } : {}),
+      },
       sessions: {
         profileName: activeProfileName,
         ...(activeProfileTarget !== undefined
@@ -1528,7 +1560,13 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         scrollOffset: sessionScrollOffset,
         loading: sessionsLoading,
         ...(sessionsError !== undefined ? { error: sessionsError } : {}),
-        directory: compactDirectory(workingDir, homeDir),
+        directory: currentProject
+          ? currentProject.name
+          : displayBackend
+            ? 'All projects'
+            : workingDir
+              ? compactDirectory(workingDir, homeDir)
+              : undefined,
         totalCount: sessionsData.length,
         ...(sessionFilter ? { filter: sessionFilter } : {}),
         ...(sessionFiltering ? { filtering: true } : {}),
@@ -1734,6 +1772,15 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     }
   }
 
+  function resetProjects(): void {
+    projectsData = [];
+    projectsLoading = false;
+    projectsError = undefined;
+    projectSelectedIndex = 0;
+    projectScrollOffset = 0;
+    currentProject = undefined;
+  }
+
   async function switchToConnect(errorMessage?: string): Promise<void> {
     await stopActiveSync();
     activeClient = undefined;
@@ -1747,6 +1794,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     sessionScrollOffset = 0;
     sessionsLoading = false;
     sessionsError = undefined;
+    resetProjects();
     modelsData = [];
     defaultModel = null;
     agentsData = [];
@@ -1788,6 +1836,135 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     render();
   }
 
+  // shortcut: waiting counts cost 2 requests per project, so only the most recently active few are checked.
+  const PROJECTS_PENDING_CHECKED = 6;
+
+  async function refreshProjects(targetClient: OpenCardClient): Promise<void> {
+    projectsLoading = true;
+    try {
+      const list = await targetClient.project.list();
+      if (stopped || activeClient !== targetClient) return;
+      const items = [...list]
+        .filter((p) => !p.time.archived)
+        .sort((a, b) => (b.time.active ?? 0) - (a.time.active ?? 0))
+        .map((p): ProjectListItem => ({
+          id: p.id,
+          name: projectDisplayName(p),
+          directory: p.canonical,
+          activeAt: p.time.active,
+        }));
+      const waiting = await Promise.all(
+        items.slice(0, PROJECTS_PENDING_CHECKED).map(async (p) => {
+          const [perms, forms] = await listPendingAt(targetClient, p.directory);
+          const count =
+            (perms.status === 'fulfilled' ? (perms.value?.data?.length ?? 0) : 0) +
+            (forms.status === 'fulfilled' ? (forms.value?.data?.length ?? 0) : 0);
+          return [p.id, count] as const;
+        }),
+      );
+      if (stopped || activeClient !== targetClient) return;
+      const counts = new Map(waiting);
+      projectsData = items.map((p) => (counts.has(p.id) ? { ...p, waiting: counts.get(p.id) } : p));
+      projectsError = undefined;
+      if (currentProject) {
+        const idx = projectsData.findIndex((p) => p.id === currentProject!.id);
+        if (idx >= 0) projectSelectedIndex = idx;
+      }
+      projectSelectedIndex = Math.min(projectSelectedIndex, projectsData.length);
+    } catch (err) {
+      if (stopped || activeClient !== targetClient) return;
+      projectsError = getErrorMessage(err);
+    } finally {
+      if (!stopped && activeClient === targetClient) projectsLoading = false;
+    }
+  }
+
+  function moveProjectSelection(index: number): void {
+    const rows = projectsData.length + 1;
+    projectSelectedIndex = Math.max(0, Math.min(index, rows - 1));
+    projectScrollOffset = computeListScrollOffset(
+      projectSelectedIndex,
+      projectScrollOffset,
+      rows,
+      PROJECTS_VISIBLE_ROWS,
+    );
+  }
+
+  /** Show the Projects screen (pixel display) or, in --display tui, the server list. */
+  async function showProjects(): Promise<void> {
+    const currentClient = activeClient;
+    if (!displayBackend || !currentClient) {
+      await switchToConnect();
+      return;
+    }
+    view = 'projects';
+    sessionFilter = '';
+    sessionFiltering = false;
+    render();
+    await refreshProjects(currentClient);
+    if (view === 'projects' && !stopped) render();
+  }
+
+  /** Open the sessions of the project at `index` (the row after the last project = all sessions). */
+  async function openProject(index: number): Promise<void> {
+    const currentClient = activeClient;
+    if (!currentClient || index < 0 || index > projectsData.length) return;
+    moveProjectSelection(index);
+    currentProject = projectsData[index];
+    view = 'sessions';
+    sessionsData = [];
+    sessionSelectedIndex = 0;
+    sessionSelectedId = undefined;
+    sessionScrollOffset = 0;
+    sessionsLoading = true;
+    sessionsError = undefined;
+    pendingBySession = new Map();
+    render();
+    await refreshSessionsList();
+    if (stopped || activeClient !== currentClient) return;
+    sessionsLoading = false;
+    render();
+  }
+
+  async function handleProjectsAction(action: KeyAction): Promise<void> {
+    switch (action.type) {
+      case 'nav_up':
+      case 'scroll_up':
+        moveProjectSelection(projectSelectedIndex - 1);
+        render();
+        return;
+      case 'nav_down':
+      case 'scroll_down':
+        moveProjectSelection(projectSelectedIndex + 1);
+        render();
+        return;
+      case 'select_option':
+        await openProject(action.index);
+        return;
+      case 'submit':
+        await openProject(projectSelectedIndex);
+        return;
+      case 'new_session':
+        currentProject = projectsData[projectSelectedIndex];
+        await createAndOpenSession();
+        return;
+      case 'retry':
+        if (activeClient) {
+          await refreshProjects(activeClient);
+          render();
+        }
+        return;
+      case 'back':
+        await switchToConnect();
+        return;
+      case 'interrupt':
+        await stop();
+        return;
+      default:
+        return;
+    }
+  }
+
   async function loadInitialServerData(
     targetClient: OpenCardClient,
     initialSessionID?: string,
@@ -1799,6 +1976,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         targetClient.model.default(),
         targetClient.agent.list(),
         refreshPendingIndex(targetClient),
+        displayBackend ? refreshProjects(targetClient) : undefined,
       ]);
 
     if (stopped || activeClient !== targetClient) return;
@@ -1876,10 +2054,12 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     sessionScrollOffset = 0;
     sessionsLoading = true;
     sessionsError = undefined;
+    resetProjects();
+    projectsLoading = Boolean(displayBackend);
     modelsData = [];
     defaultModel = null;
     agentsData = [];
-    view = 'sessions';
+    view = displayBackend ? 'projects' : 'sessions';
     tuiConnectPrevLines = undefined;
     renderer.invalidate();
     render();
@@ -2502,7 +2682,8 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
 
       const sync = currentClient.syncSession({
         sessionID,
-        location: { directory: workingDir },
+        // A session lives in its own folder on the server.
+        ...locationFor(info?.location?.directory ?? scopeDirectory()),
       });
       activeSync = sync;
       unsubscribeSync = sync.subscribe(handleSyncUpdate);
@@ -2518,12 +2699,13 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   async function refreshSessionsList(): Promise<void> {
     const currentClient = activeClient;
     if (!currentClient) return;
+    const project = currentProject;
     try {
       const [res] = await Promise.all([
-        currentClient.session.list(),
+        currentClient.session.list(project ? { project: project.id } : undefined),
         refreshPendingIndex(currentClient),
       ]);
-      if (stopped || activeClient !== currentClient) return;
+      if (stopped || activeClient !== currentClient || currentProject !== project) return;
       sessionsData = [...res.data];
       sessionsError = undefined;
       if (activeSessionId && sessionsData.some((s) => s.id === activeSessionId)) {
@@ -2531,7 +2713,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       }
       syncSessionSelection(buildSessionListItems());
     } catch (err) {
-      if (stopped || activeClient !== currentClient) return;
+      if (stopped || activeClient !== currentClient || currentProject !== project) return;
       sessionsError = getErrorMessage(err);
     }
   }
@@ -2540,9 +2722,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     const currentClient = activeClient;
     if (!currentClient) return;
     try {
-      const created = await currentClient.session.create({
-        location: { directory: workingDir },
-      });
+      const created = await currentClient.session.create(locationFor(scopeDirectory()));
       if (stopped || activeClient !== currentClient) return;
       sessionsError = undefined;
       sessionsData = [created, ...sessionsData.filter((s) => s.id !== created.id)];
@@ -3020,7 +3200,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
           render();
           return;
         }
-        await switchToConnect();
+        await showProjects();
         return;
       case 'interrupt':
         await stop();
@@ -3261,6 +3441,9 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     switch (context) {
       case 'servers':
         await handleServersAction(action);
+        return;
+      case 'projects':
+        await handleProjectsAction(action);
         return;
       case 'connect':
       case 'connect_menu':

@@ -75,7 +75,7 @@ export function sessionStateLine(item: SessionListItem): { text: string; color: 
   return { text: `idle${suffix}`, color: GUI_THEME.textDim };
 }
 
-function connectionDotColor(connection: ConnectionState): number {
+export function connectionDotColor(connection: ConnectionState): number {
   switch (connection) {
     case 'connected':
       return GUI_THEME.green;

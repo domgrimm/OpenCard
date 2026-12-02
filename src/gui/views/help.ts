@@ -140,7 +140,7 @@ const SHEETS: Partial<Record<KeyContext, readonly [SheetSection, readonly SheetS
         { actions: ['new_session'], prefer: ['n'], label: 'new session' },
         { actions: ['filter'], prefer: ['/'], label: 'filter' },
         { actions: ['retry'], prefer: ['Alt+r'], label: 'retry now' },
-        { actions: ['back'], prefer: ['Esc'], label: 'servers' },
+        { actions: ['back'], prefer: ['Esc'], label: 'projects' },
       ],
     },
     [
@@ -190,6 +190,29 @@ const SHEETS: Partial<Record<KeyContext, readonly [SheetSection, readonly SheetS
       },
     ],
   ],
+  projects: [
+    {
+      title: 'PROJECTS',
+      rows: [
+        { actions: ['submit'], prefer: ['Enter'], label: 'open sessions' },
+        { actions: ['nav_down', 'nav_up'], prefer: ['j', 'k'], label: 'move' },
+        { actions: ['select_option'], prefer: ['1'], display: '1-9', label: 'open #' },
+        { actions: ['new_session'], prefer: ['n'], label: 'new session here' },
+        { actions: ['retry'], prefer: ['Alt+r'], label: 'refresh' },
+        { actions: ['back'], prefer: ['Esc'], label: 'servers' },
+      ],
+    },
+    [
+      {
+        title: 'GO TO',
+        rows: [
+          { actions: ['switch_server'], prefer: ['Alt+g'], label: 'servers' },
+          { actions: ['quit'], prefer: ['q', 'Alt+q'], label: 'quit' },
+        ],
+      },
+      WHEN_ASKED,
+    ],
+  ],
   servers: [
     {
       title: 'SERVERS',
@@ -218,6 +241,8 @@ export function helpContextFor(state: GuiState): KeyContext {
       return 'sessions';
     case 'servers':
       return 'servers';
+    case 'projects':
+      return 'projects';
     case 'connect':
       return 'connect';
     default:

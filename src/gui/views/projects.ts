@@ -1,0 +1,132 @@
+import { sanitizeDisplayText } from '../../ui/renderer.ts';
+import { computeListScrollOffset, formatCompactTimestamp } from '../../ui/views/sessions.ts';
+import type { PixelCanvas } from '../canvas.ts';
+import { drawHintBar, drawSelectedRow, drawStatusBarFrame, STATUS_TEXT_Y } from '../chrome.ts';
+import { getSpinnerIconName } from '../font.ts';
+import { GUI_LAYOUT, GUI_THEME, type GuiState, type ProjectListItem } from '../types.ts';
+import { keycapFor } from './help.ts';
+import { connectionDotColor } from './sessions.ts';
+import { truncateStart } from './paste.ts';
+
+const HEADER_H = 15;
+export const PROJECT_ROW_H = 22;
+/** Rows (projects + the "All sessions" row) that fit above the hint bar (5 at 320x170). */
+export const PROJECTS_VISIBLE_ROWS = Math.floor(
+  (170 - GUI_LAYOUT.statusBarH - HEADER_H - GUI_LAYOUT.hintBarH) / PROJECT_ROW_H,
+);
+
+function oneLine(text: string): string {
+  return sanitizeDisplayText(text).replace(/\s*\n+\s*/g, ' ');
+}
+
+/** Display name: the project's own name, else the last folder of its path. */
+export function projectDisplayName(project: { name?: string; canonical: string }): string {
+  const named = project.name?.trim();
+  if (named) return oneLine(named);
+  const parts = project.canonical.split(/[\\/]+/).filter(Boolean);
+  return oneLine(parts[parts.length - 1] ?? project.canonical);
+}
+
+function drawProjectRow(
+  canvas: PixelCanvas,
+  item: ProjectListItem,
+  index: number,
+  selected: boolean,
+  y: number,
+  rightX: number,
+  nowMs: number,
+): void {
+  if (selected) drawSelectedRow(canvas, 0, y, rightX + 6, PROJECT_ROW_H);
+  const titleY = y + 2;
+  const detailY = titleY + 10;
+  const textX = 17;
+  canvas.drawText(index < 9 ? String(index + 1) : ' ', 6, titleY, selected ? GUI_THEME.accent : GUI_THEME.textDim);
+
+  const waiting = item.waiting ?? 0;
+  const right = waiting > 0 ? `▲ ${waiting}` : item.activeAt ? formatCompactTimestamp(item.activeAt, nowMs) : '';
+  const rightColor = waiting > 0 ? GUI_THEME.yellow : selected ? GUI_THEME.textMuted : GUI_THEME.textDim;
+  const rightW = right ? canvas.measureText(right).width : 0;
+  if (right) canvas.drawText(right, rightX - rightW, titleY, rightColor);
+  canvas.drawText(item.name, textX, titleY, GUI_THEME.text, {
+    maxWidth: Math.max(12, rightX - rightW - 6 - textX),
+  });
+  // Keep the end of the path: the folder names that tell projects apart.
+  const dir = truncateStart(canvas, oneLine(item.directory), rightX - textX);
+  canvas.drawText(dir, textX, detailY, selected ? GUI_THEME.textMuted : GUI_THEME.textDim);
+}
+
+/** Render the Projects screen: status bar, header line, two-line rows, "All sessions", hint bar. */
+export function renderProjectsView(
+  state: GuiState,
+  canvas: PixelCanvas,
+  nowMs: number = Date.now(),
+): void {
+  const w = canvas.width;
+  const h = canvas.height;
+  const projects = state.projects ?? { items: [], selectedIndex: 0, scrollOffset: 0 };
+
+  canvas.clear(GUI_THEME.bg);
+  const bodyTop = drawStatusBarFrame(canvas);
+  canvas.drawIcon('dot', 4, 4, connectionDotColor(state.connection));
+  const profile = oneLine(state.sessions.profileName || state.profileName || 'local');
+  const version = state.serverInfoLabel ? oneLine(state.serverInfoLabel) : '';
+  const versionW = version ? canvas.measureText(version).width : 0;
+  canvas.drawText(profile, 14, STATUS_TEXT_Y, GUI_THEME.text, {
+    maxWidth: Math.max(30, w - 14 - 4 - (versionW ? versionW + 10 : 0)),
+  });
+  if (version) canvas.drawText(version, w - 4 - versionW, STATUS_TEXT_Y, GUI_THEME.textMuted);
+
+  const count = projects.items.length;
+  canvas.drawText('Projects', 6, bodyTop + 4, GUI_THEME.textMuted);
+  const countText = `${count} project${count === 1 ? '' : 's'}`;
+  canvas.drawText(countText, w - 6 - canvas.measureText(countText).width, bodyTop + 4, GUI_THEME.textDim);
+
+  const listTop = bodyTop + HEADER_H;
+  const hintTop = h - GUI_LAYOUT.hintBarH;
+  const visibleRows = Math.max(1, Math.floor((hintTop - listTop) / PROJECT_ROW_H));
+
+  if (projects.loading && count === 0) {
+    canvas.drawIcon(getSpinnerIconName(state.spinnerTick ?? 0), 6, listTop + 3, GUI_THEME.accent);
+    canvas.drawText('loading projects…', 17, listTop + 2, GUI_THEME.textMuted);
+  } else {
+    // The extra last row is "All sessions", like "+ Add server" on the servers list.
+    const rows = count + 1;
+    const selected = Math.max(0, Math.min(projects.selectedIndex, count));
+    const offset = computeListScrollOffset(selected, projects.scrollOffset, rows, visibleRows);
+    const overflow = rows > visibleRows;
+    const rightX = w - (overflow ? 9 : 6);
+    const end = Math.min(rows, offset + visibleRows);
+    for (let i = offset; i < end; i++) {
+      const y = listTop + (i - offset) * PROJECT_ROW_H;
+      const item = projects.items[i];
+      if (item) {
+        drawProjectRow(canvas, item, i, i === selected, y, rightX, nowMs);
+        continue;
+      }
+      if (i === selected) drawSelectedRow(canvas, 0, y, rightX + 6, PROJECT_ROW_H);
+      canvas.drawText('All sessions', 17, y + 2, GUI_THEME.accent);
+      const detail = projects.error ? `✗ ${oneLine(projects.error)}` : 'every project, newest first';
+      canvas.drawText(detail, 17, y + 12, projects.error ? GUI_THEME.red : GUI_THEME.textDim, {
+        maxWidth: rightX - 17,
+      });
+    }
+    if (overflow) {
+      const trackH = visibleRows * PROJECT_ROW_H;
+      canvas.fillRect(w - 3, listTop, 2, trackH, GUI_THEME.scrollbarTrack);
+      const thumbH = Math.max(6, Math.round((visibleRows / rows) * trackH));
+      const maxOff = Math.max(1, rows - visibleRows);
+      const thumbY = listTop + Math.round((offset / maxOff) * (trackH - thumbH));
+      canvas.fillRect(w - 3, thumbY, 2, thumbH, GUI_THEME.scrollbarThumb);
+    }
+  }
+
+  drawHintBar(
+    canvas,
+    [
+      { key: '⏎', label: 'open' },
+      { key: 'n', label: 'new session' },
+      { key: keycapFor('switch_server', 'projects', ['Alt+g'], 'Alt g'), label: 'server' },
+    ],
+    { key: '?', label: 'keys' },
+  );
+}

@@ -56,7 +56,7 @@ describe("profiles", () => {
     // Auto-open only when the flagged profile's credential resolves.
     assert.equal(getAutoOpenProfile(example, {}), undefined);
     assert.equal(
-      getAutoOpenProfile(example, { OPENCODE_TAILSCALE_TOKEN: "t" })?.name,
+      getAutoOpenProfile(example, { OPENCODE_TAILSCALE_PASSWORD: "t" })?.name,
       "tailscale",
     );
     assert.equal(getAutoOpenProfile(setOpenOnBoot(example, undefined), {}), undefined);

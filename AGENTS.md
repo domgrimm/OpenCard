@@ -60,9 +60,9 @@ unless the plan explicitly justifies it.
 - One non-trivial logic path: **reconnect/resync** (event stream is live-only,
   no replay; `server.connected` + full re-fetch + re-list pending + dedupe; see
   PLAN §6). Keep it in one place (`client.ts`) and keep its test.
-- Keep the keymap in a single file (`keymap.ts`) across `connect`, `sessions`,
-  `chat`, `permission`, `form`, and `picker` contexts so hardware tuning is one
-  edit.
+- Keep the keymap in a single file (`keymap.ts`) across every context
+  (`servers`, `connect`, `projects`, `sessions`, `chat`, `permission`, `form`,
+  `picker`, `paste`, `help`) so hardware tuning is one edit.
 - Comments only for the *why* the code can't show, one line.
 
 ## Build / run / test
