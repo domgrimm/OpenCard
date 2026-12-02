@@ -6,6 +6,7 @@ import {
   type UiState,
 } from './types.ts';
 import { getChatCursorPosition, renderChatView } from './views/chat.ts';
+import { formFieldAcceptsText } from './views/form.ts';
 import { renderSessionsView } from './views/sessions.ts';
 
 export const ANSI = {
@@ -525,7 +526,7 @@ export function getActiveKeyContext(state: UiState): KeyContext {
     return 'permission';
   }
   if (state.form !== null) {
-    return 'form';
+    return formFieldAcceptsText(state.form) ? 'form' : 'form_choice';
   }
   if (state.picker !== null) {
     return 'picker';

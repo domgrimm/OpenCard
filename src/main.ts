@@ -3234,7 +3234,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     if (action.type === 'help') {
       const ctx = getGuiKeyContext(getState());
       // The --display tui fallback has no keys overlay to show.
-      if (displayBackend && ctx !== 'permission' && ctx !== 'form') {
+      if (displayBackend && ctx !== 'permission' && ctx !== 'form' && ctx !== 'form_choice') {
         helpOpen = true;
         render();
       }
@@ -3263,6 +3263,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         await handleServersAction(action);
         return;
       case 'connect':
+      case 'connect_menu':
         await handleConnectAction(action);
         return;
       case 'paste':
@@ -3282,6 +3283,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         await handlePermissionAction(action);
         return;
       case 'form':
+      case 'form_choice':
         await handleFormAction(action);
         return;
       case 'chat':

@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import type { FormInfo } from '@opencode/client';
 import { resolveKeySequence } from '../keymap.ts';
 import { mapSdlKeyDownToAction } from './backend.ts';
 import { PixelCanvas } from './canvas.ts';
 import { drawHintBar, drawKeycap, drawStateChip, measureKeyHint } from './chrome.ts';
-import { createDefaultGuiState, getGuiKeyContext, renderGuiFrame } from './renderer.ts';
+import {
+  createDefaultGuiState,
+  createFormPromptState,
+  getGuiKeyContext,
+  renderGuiFrame,
+} from './renderer.ts';
 import { GUI_LAYOUT, GUI_THEME } from './types.ts';
 
 test('keycaps and hint bar draw inside the bottom 13px and drop hints that do not fit', () => {
@@ -61,4 +67,43 @@ test('context and frame routing for servers, help and paste states', () => {
     const canvas = renderGuiFrame(state);
     assert.equal(canvas.width, 320);
   }
+});
+
+test('f/z/x/c act as arrows only where no text field takes letters', () => {
+  const arrows = {
+    f: { type: 'nav_up' },
+    x: { type: 'nav_down' },
+    z: { type: 'cursor_left' },
+    c: { type: 'cursor_right' },
+  } as const;
+  for (const ctx of ['servers', 'sessions', 'permission', 'form_choice', 'paste', 'help', 'connect_menu'] as const) {
+    for (const [key, action] of Object.entries(arrows)) {
+      assert.deepEqual(resolveKeySequence(key, ctx), action, `${key} in ${ctx}`);
+    }
+  }
+  for (const ctx of ['chat', 'connect', 'form', 'picker'] as const) {
+    for (const key of Object.keys(arrows)) {
+      assert.deepEqual(resolveKeySequence(key, ctx), { type: 'input', text: key }, `${key} types in ${ctx}`);
+    }
+  }
+
+  const base = createDefaultGuiState();
+  assert.equal(getGuiKeyContext({ ...base, connect: { ...base.connect, step: 1 } }), 'connect_menu');
+  assert.equal(getGuiKeyContext({ ...base, connect: { ...base.connect, step: 2 } }), 'connect');
+  const form = {
+    id: 'form-1',
+    sessionID: 'sess-1',
+    title: 'Q',
+    fields: [
+      { key: 'pick', type: 'string', title: 'Pick', options: [{ value: 'a', label: 'A' }] },
+      { key: 'draft', type: 'boolean', title: 'Draft?' },
+      { key: 'note', type: 'string', title: 'Note' },
+      { key: 'other', type: 'string', title: 'Other', options: [{ value: 'a', label: 'A' }], custom: true },
+    ],
+  } as FormInfo;
+  const prompt = createFormPromptState(form);
+  const contexts = [0, 1, 2, 3].map((fieldIndex) =>
+    getGuiKeyContext({ ...base, activeView: 'chat', form: { ...prompt, fieldIndex } }),
+  );
+  assert.deepEqual(contexts, ['form_choice', 'form_choice', 'form', 'form']);
 });

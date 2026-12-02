@@ -29,6 +29,7 @@ import {
 import {
   applyFormKeyAction,
   createFormPromptState,
+  formFieldAcceptsText,
   getVisibleFormFields,
   renderFormOverlay,
 } from './views/form.ts';
@@ -107,7 +108,7 @@ export function getGuiKeyContext(state: GuiState): KeyContext {
     return 'permission';
   }
   if (state.form !== null) {
-    return 'form';
+    return formFieldAcceptsText(state.form) ? 'form' : 'form_choice';
   }
   if (state.helpOpen) {
     return 'help';
@@ -122,7 +123,7 @@ export function getGuiKeyContext(state: GuiState): KeyContext {
     return 'servers';
   }
   if (state.activeView === 'connect') {
-    return 'connect';
+    return state.connect.step === 1 ? 'connect_menu' : 'connect';
   }
   if (state.activeView === 'sessions') {
     // Picker context has no bare-letter bindings, so typed text reaches the filter.

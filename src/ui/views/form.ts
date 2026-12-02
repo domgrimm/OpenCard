@@ -334,6 +334,18 @@ function editTextBuffer(
  * Pure state reducer for `FormPromptState` handling all `FormField` types in
  * `form` context.
  */
+/** True when the current field takes typed text (so bare letters must stay text). */
+export function formFieldAcceptsText(state: FormPromptState): boolean {
+  const visible = getVisibleFormFields(state.form, state.values);
+  const field = visible[Math.max(0, Math.min(state.fieldIndex, visible.length - 1))];
+  if (!field) return false;
+  return (
+    field.type === 'number' ||
+    field.type === 'integer' ||
+    (field.type === 'string' && (!isSelectStringField(field) || Boolean(field.custom)))
+  );
+}
+
 export function applyFormKeyAction(
   state: FormPromptState,
   action: KeyAction,

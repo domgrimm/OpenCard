@@ -3,6 +3,7 @@ import { sanitizeDisplayText } from '../../ui/renderer.ts';
 import type { FormPromptState } from '../../ui/types.ts';
 import {
   applyFormKeyAction,
+  formFieldAcceptsText,
   createFormPromptState,
   getVisibleFormFields,
 } from '../../ui/views/form.ts';
@@ -15,7 +16,7 @@ import {
 import { drawBottomSheet, drawHintBar } from '../chrome.ts';
 import { GUI_LAYOUT, GUI_THEME } from '../types.ts';
 
-export { applyFormKeyAction, createFormPromptState, getVisibleFormFields };
+export { applyFormKeyAction, createFormPromptState, formFieldAcceptsText, getVisibleFormFields };
 
 function isSelectStringField(
   field: FormField,

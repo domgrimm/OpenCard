@@ -9,10 +9,14 @@
 
 export type KeyContext =
   | 'connect'
+  /** Add-server wizard's method list: like `connect`, but no text field. */
+  | 'connect_menu'
   | 'servers'
   | 'chat'
   | 'permission'
   | 'form'
+  /** A question whose current field is a choice, not typed text. */
+  | 'form_choice'
   | 'sessions'
   | 'picker'
   | 'paste'
@@ -77,9 +81,11 @@ export const DEFAULT_ESC_TIMEOUT_MS = 50;
 
 const NAV_CONTEXTS: readonly KeyContext[] = [
   'connect',
+  'connect_menu',
   'servers',
   'permission',
   'form',
+  'form_choice',
   'sessions',
   'picker',
 ];
@@ -88,6 +94,7 @@ const NAV_CONTEXTS: readonly KeyContext[] = [
 const LIST_AND_PROMPT_CONTEXTS: readonly KeyContext[] = [
   'permission',
   'form',
+  'form_choice',
   'sessions',
   'servers',
 ];
@@ -98,15 +105,28 @@ const INTERRUPT_ON_ESC_CONTEXTS: readonly KeyContext[] = [
   'chat',
   'permission',
   'form',
+  'form_choice',
 ];
 
 const BACK_ON_ESC_CONTEXTS: readonly KeyContext[] = [
   'connect',
+  'connect_menu',
   'servers',
   'sessions',
   'picker',
   'paste',
   'help',
+];
+
+// No arrow keys on the Cardputer: f/z/x/c act as ↑←↓→ wherever no text field needs letters.
+const LETTER_ARROW_CONTEXTS: readonly KeyContext[] = [
+  'servers',
+  'sessions',
+  'permission',
+  'form_choice',
+  'paste',
+  'help',
+  'connect_menu',
 ];
 
 const OPTION_DIGIT_BINDINGS: readonly KeyBinding[] = Array.from(
@@ -190,6 +210,10 @@ export const KEY_BINDINGS: readonly KeyBinding[] = [
   { sequence: '\x1bOA', label: 'Up', action: { type: 'nav_up' }, contexts: NAV_CONTEXTS },
   { sequence: '\x1b[B', label: 'Down', action: { type: 'nav_down' }, contexts: NAV_CONTEXTS },
   { sequence: '\x1bOB', label: 'Down', action: { type: 'nav_down' }, contexts: NAV_CONTEXTS },
+  { sequence: 'f', label: 'f', action: { type: 'nav_up' }, contexts: LETTER_ARROW_CONTEXTS },
+  { sequence: 'x', label: 'x', action: { type: 'nav_down' }, contexts: LETTER_ARROW_CONTEXTS },
+  { sequence: 'z', label: 'z', action: { type: 'cursor_left' }, contexts: LETTER_ARROW_CONTEXTS },
+  { sequence: 'c', label: 'c', action: { type: 'cursor_right' }, contexts: LETTER_ARROW_CONTEXTS },
   { sequence: 'k', label: 'k', action: { type: 'nav_up' }, contexts: LIST_ONLY_CONTEXTS },
   { sequence: 'j', label: 'j', action: { type: 'nav_down' }, contexts: LIST_ONLY_CONTEXTS },
   { sequence: '\t', label: 'Tab', action: { type: 'cycle_option', direction: 1 } },
@@ -237,10 +261,10 @@ export const KEY_BINDINGS: readonly KeyBinding[] = [
   { sequence: 'e', label: 'e', action: { type: 'edit_item' }, contexts: ['servers', 'paste'] },
   { sequence: 'd', label: 'd', action: { type: 'delete_item' }, contexts: ['servers'] },
   { sequence: '\x1br', label: 'Alt+r', action: { type: 'retry' } },
-  { sequence: '\x1br', label: 'Alt+r', action: { type: 'request_pair_code' }, contexts: ['connect'] },
+  { sequence: '\x1br', label: 'Alt+r', action: { type: 'request_pair_code' }, contexts: ['connect', 'connect_menu'] },
   { sequence: '\t', label: 'Tab', action: { type: 'cycle_agent' }, contexts: ['chat'] },
   { sequence: '\x1bt', label: 'Alt+t', action: { type: 'toggle_thinking' } },
-  { sequence: '\x1bp', label: 'Alt+p', action: { type: 'paste_remote' }, contexts: ['connect'] },
+  { sequence: '\x1bp', label: 'Alt+p', action: { type: 'paste_remote' }, contexts: ['connect', 'connect_menu'] },
   { sequence: '\x1bn', label: 'Alt+n', action: { type: 'regenerate' }, contexts: ['paste'] },
   { sequence: 'n', label: 'n', action: { type: 'reject' }, contexts: ['paste'] },
 ];
