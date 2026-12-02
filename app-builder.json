@@ -17,7 +17,7 @@
       "deploy/store/screenshots/1-servers.png"
     ],
     "icon": "deploy/applaunch/images/opencard.png",
-    "license": "TODO",
+    "license": "MIT",
     "source_repo": "https://github.com/domgrimm/OpenCard",
     "author": { "github": "domgrimm", "display_name": "Dom" },
     "share_code": "OPCD",

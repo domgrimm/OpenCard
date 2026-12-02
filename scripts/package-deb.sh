@@ -39,6 +39,7 @@ install -m 0644 deploy/applaunch/opencard.desktop "$STAGE/usr/share/APPLaunch/ap
 install -m 0644 deploy/applaunch/images/opencard.png deploy/applaunch/images/opencard_100.png \
   deploy/applaunch/images/opencard_80.png "$STAGE/usr/share/APPLaunch/share/images/"
 install -m 0644 README.md profiles.example.json "$STAGE/usr/share/doc/$PACKAGE/"
+install -m 0644 LICENSE "$STAGE/usr/share/doc/$PACKAGE/copyright"
 
 INSTALLED_KB="$(du -sk --exclude=DEBIAN "$STAGE" | cut -f1)"
 cat > "$STAGE/DEBIAN/control" <<EOF

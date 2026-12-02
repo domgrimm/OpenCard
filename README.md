@@ -123,3 +123,7 @@ Over SSH it keeps reading the terminal; `OPENCARD_INPUT=evdev|tty`,
 The GUI has an in-memory backend, so every screen is testable without hardware.
 [`PLAN.md`](PLAN.md) explains the design and constraints, and
 [`AGENTS.md`](AGENTS.md) has the rules for contributors (and coding agents).
+
+## License
+
+[MIT](LICENSE)
