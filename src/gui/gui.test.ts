@@ -240,10 +240,13 @@ describe('gui/backend (fbdev, sdl2, memory, detectDisplayKind)', () => {
       fs.writeFileSync(path.join(sysfsRoot, 'fb0', 'stride'), '640\n');
       fs.writeFileSync(fb0Path, Buffer.alloc(640 * 170));
 
+      // Launchers pass an alias (Gh0st OS: /dev/fb_lcd -> fb0); sysfs is looked up by the real name.
+      const aliasPath = path.join(tmpDir, 'fb_lcd');
+      fs.symlinkSync(fb0Path, aliasPath);
       const ttyWrites: string[] = [];
       const fb16 = createFbdevBackend({
         sysfsRoot,
-        env: { OPENCARD_FBDEV: fb0Path },
+        env: { APPLAUNCH_LINUX_FBDEV_DEVICE: aliasPath },
         ttyStream: { write: (chunk) => ttyWrites.push(chunk) },
       });
       assert.equal(fb16.kind, 'fbdev');

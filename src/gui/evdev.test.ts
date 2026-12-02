@@ -10,6 +10,7 @@ import {
   findKeyboardEventNodes,
   INPUT_EVENT_SIZE,
   keySequenceFor,
+  parseKeymap,
   type KeyboardSource,
   resolveKeyboardDevice,
 } from './evdev.ts';
@@ -142,4 +143,20 @@ test('a launcher-started app takes keys from the device keyboard and ignores a c
   assert.equal(app.getState().connect.selectedProfileIndex, before + 1);
   await app.stop();
   assert.equal(closed, true);
+});
+
+test('the launcher keymap gives symbols their own keycodes, overriding the US table', () => {
+  const keymap = parseKeymap(`# -- Row 3 --
+keycode 90 = comma             # 0xe7 -> ,
+keycode 92 = slash             # 0xc5 -> /
+keycode 93 = question          # 0xd5 -> ?
+keycode 51 = ampersand
+keycode 26 = exclam
+`);
+  assert.equal(keymap.get(92), '/');
+  assert.equal(keymap.get(51), '&');
+  const decode = createKeyDecoder(keymap);
+  assert.deepEqual(decode(events([92, 1], [93, 1], [51, 1], [KEY_F, 1])), ['/', '?', '&', 'f']);
+  assert.deepEqual(decode(events([KEY_LEFTALT, 1], [93, 1], [KEY_LEFTALT, 0])), ['\x1b?'], 'Alt+? still opens the keys overlay');
+  assert.deepEqual(resolveKeySequence(decode(events([92, 1]))[0]!, 'sessions'), { type: 'filter' });
 });

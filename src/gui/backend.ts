@@ -254,7 +254,13 @@ export function createFbdevBackend(
   const env = options?.env ?? process.env;
   const devicePath = resolveFbdevDevicePath(options?.devicePath, env);
   const sysfsRoot = options?.sysfsRoot ?? '/sys/class/graphics';
-  const fbName = path.basename(devicePath);
+  // Launchers pass aliases like /dev/fb_lcd -> fb0; sysfs only knows the real name.
+  let fbName = path.basename(devicePath);
+  try {
+    fbName = path.basename(fs.realpathSync(devicePath));
+  } catch {
+    // Keep the given name; opening the device below reports the real problem.
+  }
 
   const virtualSize = parseFbVirtualSize(
     readSysfsText(sysfsRoot, fbName, 'virtual_size'),

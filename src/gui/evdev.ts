@@ -78,8 +78,45 @@ function xtermMod(mods: KeyModifiers): number {
   return 1 + (mods.shift ? 1 : 0) + (mods.alt ? 2 : 0) + (mods.ctrl ? 4 : 0);
 }
 
+/** Characters for the keysym names used in kbd keymaps (`keycode 92 = slash`). */
+const KEYSYM_CHARS: Readonly<Record<string, string>> = {
+  exclam: '!', at: '@', numbersign: '#', dollar: '$', percent: '%', asciicircum: '^',
+  ampersand: '&', asterisk: '*', parenleft: '(', parenright: ')', asciitilde: '~',
+  grave: '`', underscore: '_', minus: '-', plus: '+', equal: '=', bracketleft: '[',
+  bracketright: ']', braceleft: '{', braceright: '}', semicolon: ';', colon: ':',
+  apostrophe: "'", quotedbl: '"', less: '<', greater: '>', backslash: '\\', bar: '|',
+  comma: ',', period: '.', slash: '/', question: '?', space: ' ',
+};
+
+/** Keycode -> character overrides from a kbd keymap file. */
+export type Keymap = ReadonlyMap<number, string>;
+
+/** Parse `keycode N = keysym` lines (the CardputerZero gives each symbol its own keycode). */
+export function parseKeymap(text: string): Keymap {
+  const map = new Map<number, string>();
+  for (const line of text.split('\n')) {
+    const m = /^\s*keycode\s+(\d+)\s*=\s*(\S+)/.exec(line);
+    if (!m) continue;
+    const name = m[2]!;
+    const ch = KEYSYM_CHARS[name] ?? (Array.from(name).length === 1 ? name : undefined);
+    if (ch !== undefined) map.set(Number(m[1]), ch);
+  }
+  return map;
+}
+
+/** The keymap the launcher names in `APPLAUNCH_LINUX_KEYBOARD_MAP`, if it can be read. */
+export function loadLauncherKeymap(env: Record<string, string | undefined> = process.env): Keymap | undefined {
+  const file = env.OPENCARD_KEYMAP?.trim() || env.APPLAUNCH_LINUX_KEYBOARD_MAP?.trim();
+  if (!file) return undefined;
+  try {
+    return parseKeymap(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
 /** Terminal byte sequence for a key press, or undefined for keys OpenCard ignores. */
-export function keySequenceFor(code: number, mods: KeyModifiers): string | undefined {
+export function keySequenceFor(code: number, mods: KeyModifiers, keymap?: Keymap): string | undefined {
   const arrow = ARROWS[code];
   if (arrow) {
     const m = xtermMod(mods);
@@ -109,6 +146,8 @@ export function keySequenceFor(code: number, mods: KeyModifiers): string | undef
     case KEY.PAGEDOWN:
       return '\x1b[6~';
   }
+  const mapped = keymap?.get(code);
+  if (mapped !== undefined) return mods.alt ? `\x1b${mapped}` : mapped;
   const pair = PRINTABLE[code];
   if (!pair) return undefined;
   const isLetter = /[a-z]/.test(pair[0]);
@@ -121,7 +160,7 @@ export function keySequenceFor(code: number, mods: KeyModifiers): string | undef
 }
 
 /** Stateful decoder: feed raw evdev bytes, get terminal sequences for key presses. */
-export function createKeyDecoder(): (chunk: Uint8Array) => string[] {
+export function createKeyDecoder(keymap?: Keymap): (chunk: Uint8Array) => string[] {
   const held = new Set<number>();
   let capsLock = false;
   let pending = new Uint8Array(0);
@@ -150,7 +189,7 @@ export function createKeyDecoder(): (chunk: Uint8Array) => string[] {
         ctrl: held.has(KEY.LEFTCTRL) || held.has(KEY.RIGHTCTRL),
         alt: held.has(KEY.LEFTALT) || held.has(KEY.RIGHTALT),
         capsLock,
-      });
+      }, keymap);
       if (seq !== undefined) out.push(seq);
     }
     pending = data.slice(offset);
@@ -217,11 +256,11 @@ export interface KeyboardSource {
 }
 
 /** Read key presses from an evdev node, e.g. `/dev/input/event0`. */
-export function createEvdevKeyboard(devicePath: string): KeyboardSource {
+export function createEvdevKeyboard(devicePath: string, keymap?: Keymap): KeyboardSource {
   let stream: fs.ReadStream | undefined;
   return {
     start(onSequence, onError) {
-      const decode = createKeyDecoder();
+      const decode = createKeyDecoder(keymap);
       stream = fs.createReadStream(devicePath, { highWaterMark: INPUT_EVENT_SIZE * 32 });
       stream.on('data', (chunk) => {
         const bytes = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;

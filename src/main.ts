@@ -39,6 +39,7 @@ import {
 } from './gui/backend.ts';
 import {
   createEvdevKeyboard,
+  loadLauncherKeymap,
   resolveKeyboardDevice,
   type KeyboardSource,
 } from './gui/evdev.ts';
@@ -475,7 +476,7 @@ export async function resolveCliDisplay(
   if (options.requestedMode !== 'auto') {
     switch (detected) {
       case 'fb':
-        return { mode: 'fb', backend: makeFbdev({ env, ttyStream: options.stdout }) };
+        return { mode: 'fb', backend: makeFbdev({ env, ttyStream: isTTY ? options.stdout : undefined }) };
       case 'sdl':
         return { mode: 'sdl', backend: await makeSdl2({ env }) };
       case 'headless':
@@ -497,7 +498,7 @@ export async function resolveCliDisplay(
       });
       if (fbDetected === 'fb') {
         try {
-          return { mode: 'fb', backend: makeFbdev({ env, ttyStream: options.stdout }) };
+          return { mode: 'fb', backend: makeFbdev({ env, ttyStream: isTTY ? options.stdout : undefined }) };
         } catch {
           // Fall through to TUI/headless below.
         }
@@ -508,8 +509,10 @@ export async function resolveCliDisplay(
 
   if (detected === 'fb') {
     try {
-      return { mode: 'fb', backend: makeFbdev({ env, ttyStream: options.stdout }) };
-    } catch {
+      return { mode: 'fb', backend: makeFbdev({ env, ttyStream: isTTY ? options.stdout : undefined }) };
+    } catch (err) {
+      // Without this a launcher-started run falls back to an invisible display and exits silently.
+      process.stderr.write(`opencard: can't use the framebuffer: ${getErrorMessage(err)}\n`);
       return isTTY ? { mode: 'tui' } : { mode: 'headless', backend: makeMemory() };
     }
   }
@@ -3762,7 +3765,7 @@ export async function runCli(
   if (deps?.keyboard === undefined && shouldUseEvdevKeyboard(env, resolvedDisplay.mode, Boolean(stdin.isTTY))) {
     const device = resolveKeyboardDevice({ env });
     if (device) {
-      keyboard = createEvdevKeyboard(device);
+      keyboard = createEvdevKeyboard(device, loadLauncherKeymap(env));
     } else {
       stdout.write('opencard: no keyboard input device found (set OPENCARD_KEYDEV); reading stdin\n');
     }
