@@ -6,12 +6,15 @@ import {
   createOpenCardClient,
   pairAndConnect,
   redeemPairingCode,
+  watchPendingPrompts,
   type AgentInfo,
   type ClientFactory,
   type ConnectionPhase,
   type FormInfo,
   type ModelInfo,
   type OpenCardClient,
+  type PendingPrompt,
+  type PromptWatcher,
   type OpenCodeEvent,
   type PermissionRequest,
   type SessionInfo,
@@ -43,6 +46,14 @@ import {
   resolveKeyboardDevice,
   type KeyboardSource,
 } from './gui/evdev.ts';
+import {
+  connectShellLink,
+  gh0stNoticeDir,
+  removeNotice,
+  writeNotice,
+  type ShellLink,
+  type ShellLinkHandlers,
+} from './gui/gh0st.ts';
 import { getGuiKeyContext, renderGuiFrame } from './gui/renderer.ts';
 import type {
   ConnectCheckResult,
@@ -237,6 +248,10 @@ export interface OpenCardAppOptions {
   readonly startPasteBridge?: (options: PasteBridgeOptions) => PasteBridge;
   /** Key source used instead of stdin (the built-in keyboard when started from the launcher). */
   readonly keyboard?: KeyboardSource;
+  /** Override the Gh0st OS shell link (tests); default connects when GH0ST_SHELL_FD is set. */
+  readonly connectShell?: (handlers: ShellLinkHandlers) => ShellLink | undefined;
+  /** Override where Gh0st OS notices are written (tests). */
+  readonly noticeDir?: string;
 }
 
 export interface OpenCardApp {
@@ -1680,6 +1695,8 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     keyParser.setContext(getGuiKeyContext(state));
 
     if (displayBackend && guiCanvas) {
+      // Paused by Gh0st OS: another app owns the panel until resume.
+      if (paused) return lastFrame;
       if (
         state.connection === 'connecting' ||
         state.connection === 'reconnecting' ||
@@ -1849,6 +1866,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   }
 
   async function switchToConnect(errorMessage?: string): Promise<void> {
+    stopWatchingPrompts();
     await stopActiveSync();
     activeClient = undefined;
     activeSessionId = undefined;
@@ -2088,6 +2106,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     targetClient: OpenCardClient,
     initialSessionID?: string,
   ): Promise<void> {
+    watchPrompts(targetClient);
     const [sessionsRes, modelsRes, defaultModelRes, agentsRes] =
       await Promise.allSettled([
         targetClient.session.list({ archived: 'false' }),
@@ -3776,25 +3795,111 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     void stop();
   };
 
+  function startKeyboard(): void {
+    options.keyboard?.start(
+      (sequence) => {
+        if (stopped || paused) return;
+        void enqueueActions([resolveKeySequence(sequence, getGuiKeyContext(getState()))]);
+      },
+      (err) => {
+        if (stopped) return;
+        const denied = (err as { code?: string } | undefined)?.code === 'EACCES';
+        connectionError = denied
+          ? 'Keyboard: permission denied (add this user to the input group)'
+          : `Keyboard: ${getErrorMessage(err)}`;
+        render();
+      },
+    );
+  }
+
+  // --- Gh0st OS: pause/resume over the shell link, notices for prompts while in the background ---
+  let paused = false;
+  let shellLink: ShellLink | undefined;
+  let promptWatcher: PromptWatcher | undefined;
+  let pendingPrompts: readonly PendingPrompt[] = [];
+  const postedNotices = new Set<string>();
+  const noticeDir = options.noticeDir ?? gh0stNoticeDir(env, homeDir);
+
+  function promptSessionTitle(sessionID: string): string {
+    return sessionsData.find((s) => s.id === sessionID)?.title?.trim() || 'a session';
+  }
+
+  /** While paused, one notice per session with prompts; cleared ones are removed. */
+  function syncNotices(): void {
+    const bySession = new Map<string, PendingPrompt[]>();
+    if (paused) {
+      for (const p of pendingPrompts) bySession.set(p.sessionID, [...(bySession.get(p.sessionID) ?? []), p]);
+    }
+    for (const sessionID of [...postedNotices]) {
+      if (!bySession.has(sessionID)) {
+        removeNotice(noticeDir, sessionID);
+        postedNotices.delete(sessionID);
+      }
+    }
+    for (const [sessionID, prompts] of bySession) {
+      const first = prompts[0]!;
+      try {
+        writeNotice(noticeDir, sessionID, {
+          title: first.kind === 'permission' ? `Approve ${first.label}` : `Answer: ${first.label}`,
+          body: `${promptSessionTitle(sessionID)} is waiting on you`,
+          tone: 'warning',
+          count: prompts.length,
+        });
+        postedNotices.add(sessionID);
+      } catch {
+        // A notice is a nicety; never let it break the app.
+      }
+    }
+  }
+
+  function onPromptsChanged(prompts: readonly PendingPrompt[]): void {
+    const before = new Set(pendingPrompts.map((p) => p.id));
+    pendingPrompts = prompts;
+    if (paused) {
+      syncNotices();
+      return;
+    }
+    // In front: the open session shows its own prompt; others get a toast.
+    const fresh = prompts.find(
+      (p) => !before.has(p.id) && !(view === 'chat' && p.sessionID === activeSessionId),
+    );
+    if (fresh) shellLink?.toast(`${promptSessionTitle(fresh.sessionID)} needs you`);
+  }
+
+  function watchPrompts(client: OpenCardClient): void {
+    promptWatcher?.stop();
+    pendingPrompts = [];
+    promptWatcher = shellLink ? watchPendingPrompts(client, onPromptsChanged) : undefined;
+  }
+
+  function stopWatchingPrompts(): void {
+    promptWatcher?.stop();
+    promptWatcher = undefined;
+    pendingPrompts = [];
+    syncNotices();
+  }
+
+  const shellHandlers: ShellLinkHandlers = {
+    onPause() {
+      paused = true;
+      options.keyboard?.close();
+      syncNotices();
+    },
+    onResume() {
+      paused = false;
+      syncNotices();
+      startKeyboard();
+      renderer.invalidate();
+      render();
+    },
+  };
+
   function attachListeners(): void {
     if (listenersAttached) return;
     listenersAttached = true;
 
     if (options.keyboard) {
-      options.keyboard.start(
-        (sequence) => {
-          if (stopped) return;
-          void enqueueActions([resolveKeySequence(sequence, getGuiKeyContext(getState()))]);
-        },
-        (err) => {
-          if (stopped) return;
-          const denied = (err as { code?: string } | undefined)?.code === 'EACCES';
-          connectionError = denied
-            ? 'Keyboard: permission denied (add this user to the input group)'
-            : `Keyboard: ${getErrorMessage(err)}`;
-          render();
-        },
-      );
+      startKeyboard();
     } else {
       if (stdin.isTTY && typeof stdin.setRawMode === 'function') {
         stdin.setRawMode(true);
@@ -3853,6 +3958,11 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       renderer.enter();
     }
     attachListeners();
+    shellLink = options.connectShell
+      ? options.connectShell(shellHandlers)
+      : displayBackend
+        ? connectShellLink(env, shellHandlers)
+        : undefined;
     if (
       displayBackend?.pollEvents &&
       (displayBackend.kind === 'sdl2' ||
@@ -3903,6 +4013,8 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   async function stop(): Promise<void> {
     if (stopped) return;
     stopped = true;
+    stopWatchingPrompts();
+    shellLink?.close();
     closePaste();
     clearEscTimer();
     cancelAutoOpen();

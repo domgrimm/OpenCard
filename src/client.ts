@@ -661,6 +661,94 @@ function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+/** A permission request or question waiting on the user, in any session. */
+export interface PendingPrompt {
+  readonly id: string;
+  readonly sessionID: string;
+  readonly kind: "permission" | "form";
+  /** The permission's action (e.g. "bash") or the question's title. */
+  readonly label: string;
+}
+
+const PROMPT_EVENT_TYPES = [
+  "server.connected",
+  "permission.asked",
+  "permission.replied",
+  "form.created",
+  "form.replied",
+  "form.cancelled",
+] as const;
+
+/** Fold one event into `prompts`; returns true when the set changed. */
+export function applyPromptEvent(prompts: Map<string, PendingPrompt>, event: OpenCodeEvent): boolean {
+  const data = event.data as Record<string, unknown> | undefined;
+  switch (event.type) {
+    case "server.connected": {
+      // Live-only stream: answers given while disconnected were missed, so start clean rather than alert on stale prompts.
+      const had = prompts.size > 0;
+      prompts.clear();
+      return had;
+    }
+    case "permission.asked": {
+      const id = String(data?.id ?? "");
+      if (!id) return false;
+      prompts.set(id, { id, sessionID: String(data?.sessionID ?? ""), kind: "permission", label: String(data?.action ?? "") });
+      return true;
+    }
+    case "form.created": {
+      const form = data?.form as Record<string, unknown> | undefined;
+      const id = String(form?.id ?? "");
+      if (!id) return false;
+      prompts.set(id, { id, sessionID: String(form?.sessionID ?? ""), kind: "form", label: String(form?.title ?? "") });
+      return true;
+    }
+    case "permission.replied":
+      return prompts.delete(String(data?.requestID ?? ""));
+    case "form.replied":
+    case "form.cancelled":
+      return prompts.delete(String(data?.id ?? ""));
+    default:
+      return false;
+  }
+}
+
+export interface PromptWatcher {
+  stop(): void;
+}
+
+/**
+ * Follow prompts across every session on the server (one GET /api/event
+ * stream filtered to prompt events), reconnecting with backoff. No polling.
+ */
+export function watchPendingPrompts(
+  client: Pick<OpenCardClient, "event">,
+  onChange: (prompts: readonly PendingPrompt[]) => void,
+  options?: { backoff?: BackoffOptions; sleep?: (ms: number, signal: AbortSignal) => Promise<void> },
+): PromptWatcher {
+  const controller = new AbortController();
+  const prompts = new Map<string, PendingPrompt>();
+  const sleep = options?.sleep ?? defaultSleep;
+  void (async () => {
+    let attempt = 0;
+    while (!controller.signal.aborted) {
+      try {
+        const events = client.event.subscribe({ types: [...PROMPT_EVENT_TYPES], signal: controller.signal });
+        for await (const event of events) {
+          if (controller.signal.aborted) break;
+          attempt = 0;
+          if (applyPromptEvent(prompts, event)) onChange([...prompts.values()]);
+        }
+      } catch {
+        // Dropped stream: retry below.
+      }
+      if (controller.signal.aborted) break;
+      attempt += 1;
+      await sleep(computeBackoffDelay(attempt, options?.backoff), controller.signal);
+    }
+  })();
+  return { stop: () => controller.abort() };
+}
+
 function toError(err: unknown): Error {
   return err instanceof Error ? err : new Error(String(err));
 }

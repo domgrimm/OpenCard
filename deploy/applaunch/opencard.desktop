@@ -7,3 +7,5 @@ Icon=share/images/opencard.png
 Terminal=false
 Categories=Development;
 StartupNotify=false
+X-Gh0st-Background=true
+X-Gh0st-Permissions=network
