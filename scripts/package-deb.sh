@@ -69,6 +69,8 @@ EOF
 cat > "$STAGE/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
+# A copy left running in the background (Gh0st OS) would keep serving the old version.
+pkill -TERM -x opencard 2>/dev/null || true
 echo "OpenCard installed. If it is not on the home screen yet: systemctl --user restart APPLaunch.service"
 exit 0
 EOF
