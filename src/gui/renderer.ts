@@ -127,11 +127,12 @@ export function getGuiKeyContext(state: GuiState): KeyContext {
     return state.connect.step === 1 ? 'connect_menu' : 'connect';
   }
   if (state.activeView === 'projects') {
-    return 'projects';
+    // Picker context has no bare-letter bindings, so typed text reaches the filter.
+    return state.projects?.filtering ? 'picker' : 'projects';
   }
   if (state.activeView === 'sessions') {
     // Picker context has no bare-letter bindings, so typed text reaches the filter.
-    return state.sessions.filtering ? 'picker' : 'sessions';
+    return state.sessions.filtering || state.sessions.rename !== undefined ? 'picker' : 'sessions';
   }
   return 'chat';
 }

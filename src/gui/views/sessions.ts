@@ -7,6 +7,7 @@ import {
 } from '../../ui/views/sessions.ts';
 import type { PixelCanvas } from '../canvas.ts';
 import {
+  drawBottomSheet,
   drawHintBar,
   drawSelectedRow,
   drawStatusBarFrame,
@@ -146,6 +147,18 @@ function drawHeaderLine(state: GuiState, canvas: PixelCanvas, y: number, shown: 
   const total = sessions.totalCount ?? sessions.items.length;
   const filter = sessions.filter ?? '';
 
+  if (sessions.rename !== undefined) {
+    canvas.drawText('Name', 6, textY, GUI_THEME.accent);
+    const shownText = canvas.truncateTextToWidth(oneLine(sessions.rename), w - 6 - 36 - 8);
+    canvas.drawText(shownText, 36, textY, GUI_THEME.text);
+    canvas.fillRect(36 + canvas.measureText(shownText).advanceWidth, textY - 1, 6, 9, GUI_THEME.accent);
+    return;
+  }
+  if (sessions.notice) {
+    canvas.drawText(oneLine(sessions.notice), 6, textY, GUI_THEME.green, { maxWidth: w - 12 });
+    return;
+  }
+
   if (sessions.filtering || filter.length > 0) {
     const count = `${shown} of ${total}`;
     const countW = canvas.measureText(count).width;
@@ -272,6 +285,21 @@ export function renderSessionsView(
     }
   }
 
+  if (sessions.confirmDelete !== undefined) {
+    const sheetTop = drawBottomSheet(canvas, GUI_LAYOUT.hintBarH + 30, GUI_THEME.red);
+    canvas.drawText(`Delete "${oneLine(sessions.confirmDelete)}"?`, 6, sheetTop + 5, GUI_THEME.text, {
+      maxWidth: w - 12,
+    });
+    canvas.drawText('Its messages are removed from the server.', 6, sheetTop + 16, GUI_THEME.textMuted, {
+      maxWidth: w - 12,
+    });
+    drawHintBar(canvas, [{ key: 'y', label: 'delete' }], { key: 'Esc', label: 'keep' });
+    return;
+  }
+  if (sessions.rename !== undefined) {
+    drawHintBar(canvas, [{ key: '⏎', label: 'save' }], { key: 'Esc', label: 'cancel' });
+    return;
+  }
   if (sessions.filtering) {
     drawHintBar(
       canvas,

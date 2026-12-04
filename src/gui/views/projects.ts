@@ -54,6 +54,44 @@ export function groupProjectsByFolder(list: readonly ProjectRecord[]): ProjectLi
   return rows.sort((a, b) => (b.activeAt ?? 0) - (a.activeAt ?? 0));
 }
 
+/** Projects active this recently (or with something waiting) show by default. */
+export const RECENT_PROJECT_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * Which projects to list: a filter searches every project by name or path;
+ * otherwise only recent ones, unless older ones are shown (or none are recent).
+ */
+export function visibleProjects(
+  all: readonly ProjectListItem[],
+  options: { readonly nowMs: number; readonly showOlder: boolean; readonly filter: string },
+): { readonly items: ProjectListItem[]; readonly olderCount: number } {
+  const query = options.filter.trim().toLowerCase();
+  if (query) {
+    return {
+      items: all.filter(
+        (p) => p.name.toLowerCase().includes(query) || p.directory.toLowerCase().includes(query),
+      ),
+      olderCount: 0,
+    };
+  }
+  const recent = all.filter(
+    (p) => (p.waiting ?? 0) > 0 || (p.activeAt ?? 0) >= options.nowMs - RECENT_PROJECT_MS,
+  );
+  if (recent.length === 0) return { items: [...all], olderCount: 0 };
+  return { items: options.showOlder ? [...all] : recent, olderCount: all.length - recent.length };
+}
+
+/** Row layout under the projects: the optional "older projects" toggle, then "All sessions". */
+export function projectRowLayout(itemCount: number, olderCount: number): {
+  readonly toggleRow: number;
+  readonly allRow: number;
+  readonly rowCount: number;
+} {
+  const toggleRow = olderCount > 0 ? itemCount : -1;
+  const allRow = itemCount + (toggleRow >= 0 ? 1 : 0);
+  return { toggleRow, allRow, rowCount: allRow + 1 };
+}
+
 /** Display name: the project's own name, else the last folder of its path. */
 export function projectDisplayName(project: { name?: string; canonical: string }): string {
   const named = project.name?.trim();
@@ -112,9 +150,24 @@ export function renderProjectsView(
   if (version) canvas.drawText(version, w - 4 - versionW, STATUS_TEXT_Y, GUI_THEME.textMuted);
 
   const count = projects.items.length;
-  canvas.drawText('Projects', 6, bodyTop + 4, GUI_THEME.textMuted);
-  const countText = `${count} project${count === 1 ? '' : 's'}`;
-  canvas.drawText(countText, w - 6 - canvas.measureText(countText).width, bodyTop + 4, GUI_THEME.textDim);
+  const total = projects.totalCount ?? count;
+  const filter = projects.filter ?? '';
+  const textY = bodyTop + 4;
+  if (projects.filtering || filter) {
+    const countText = `${count} of ${total}`;
+    const countW = canvas.measureText(countText).width;
+    canvas.drawText(countText, w - 6 - countW, textY, GUI_THEME.textDim);
+    canvas.drawText('/', 6, textY, GUI_THEME.accent);
+    const shown = canvas.truncateTextToWidth(oneLine(filter), w - 6 - countW - 8 - 16);
+    canvas.drawText(shown, 16, textY, projects.filtering ? GUI_THEME.text : GUI_THEME.textMuted);
+    if (projects.filtering) {
+      canvas.fillRect(16 + canvas.measureText(shown).advanceWidth, textY - 1, 6, 9, GUI_THEME.accent);
+    }
+  } else {
+    canvas.drawText('Projects', 6, textY, GUI_THEME.textMuted);
+    const countText = `${total} project${total === 1 ? '' : 's'}`;
+    canvas.drawText(countText, w - 6 - canvas.measureText(countText).width, textY, GUI_THEME.textDim);
+  }
 
   const listTop = bodyTop + HEADER_H;
   const hintTop = h - GUI_LAYOUT.hintBarH;
@@ -124,9 +177,10 @@ export function renderProjectsView(
     canvas.drawIcon(getSpinnerIconName(state.spinnerTick ?? 0), 6, listTop + 3, GUI_THEME.accent);
     canvas.drawText('loading projects…', 17, listTop + 2, GUI_THEME.textMuted);
   } else {
-    // The extra last row is "All sessions", like "+ Add server" on the servers list.
-    const rows = count + 1;
-    const selected = Math.max(0, Math.min(projects.selectedIndex, count));
+    // Extra rows: the older-projects toggle (if any), then "All sessions", like "+ Add server".
+    const layout = projectRowLayout(count, projects.olderCount ?? 0);
+    const rows = layout.rowCount;
+    const selected = Math.max(0, Math.min(projects.selectedIndex, rows - 1));
     const offset = computeListScrollOffset(selected, projects.scrollOffset, rows, visibleRows);
     const overflow = rows > visibleRows;
     const rightX = w - (overflow ? 9 : 6);
@@ -139,6 +193,15 @@ export function renderProjectsView(
         continue;
       }
       if (i === selected) drawSelectedRow(canvas, 0, y, rightX + 6, PROJECT_ROW_H);
+      if (i === layout.toggleRow) {
+        const older = projects.olderCount ?? 0;
+        const label = projects.showingOlder
+          ? '− Hide older projects'
+          : `+ ${older} older project${older === 1 ? '' : 's'}`;
+        canvas.drawText(label, 17, y + 2, GUI_THEME.textMuted);
+        canvas.drawText('no activity in 30 days', 17, y + 12, GUI_THEME.textDim, { maxWidth: rightX - 17 });
+        continue;
+      }
       canvas.drawText('All sessions', 17, y + 2, GUI_THEME.accent);
       const detail = projects.error ? `✗ ${oneLine(projects.error)}` : 'every project, newest first';
       canvas.drawText(detail, 17, y + 12, projects.error ? GUI_THEME.red : GUI_THEME.textDim, {
@@ -155,11 +218,16 @@ export function renderProjectsView(
     }
   }
 
+  if (projects.filtering) {
+    drawHintBar(canvas, [{ key: '⏎', label: 'open' }, { key: '↑↓', label: 'move' }], { key: 'Esc', label: 'done' });
+    return;
+  }
   drawHintBar(
     canvas,
     [
       { key: '⏎', label: 'open' },
-      { key: 'n', label: 'new session' },
+      { key: 'n', label: 'new' },
+      { key: '/', label: 'filter' },
       { key: keycapFor('switch_server', 'projects', ['Alt+g'], 'Alt g'), label: 'server' },
     ],
     { key: '?', label: 'keys' },

@@ -57,6 +57,7 @@ export type KeyAction =
   | { type: 'add_item' }
   | { type: 'edit_item' }
   | { type: 'delete_item' }
+  | { type: 'archive_item' }
   | { type: 'retry' }
   | { type: 'cycle_agent' }
   | { type: 'toggle_thinking' }
@@ -261,10 +262,11 @@ export const KEY_BINDINGS: readonly KeyBinding[] = [
   // Redesign additions (help overlay, filters, server list, pairing, paste bridge)
   { sequence: '?', label: '?', action: { type: 'help' }, contexts: ['sessions', 'servers', 'projects'] },
   { sequence: '\x1b?', label: 'Alt+?', action: { type: 'help' } },
-  { sequence: '/', label: '/', action: { type: 'filter' }, contexts: ['sessions'] },
+  { sequence: '/', label: '/', action: { type: 'filter' }, contexts: ['sessions', 'projects'] },
   { sequence: '+', label: '+', action: { type: 'add_item' }, contexts: ['servers'] },
-  { sequence: 'e', label: 'e', action: { type: 'edit_item' }, contexts: ['servers', 'paste'] },
-  { sequence: 'd', label: 'd', action: { type: 'delete_item' }, contexts: ['servers'] },
+  { sequence: 'e', label: 'e', action: { type: 'edit_item' }, contexts: ['servers', 'paste', 'sessions'] },
+  { sequence: 'd', label: 'd', action: { type: 'delete_item' }, contexts: ['servers', 'sessions'] },
+  { sequence: 'a', label: 'a', action: { type: 'archive_item' }, contexts: ['sessions'] },
   { sequence: '\x1br', label: 'Alt+r', action: { type: 'retry' } },
   { sequence: '\x1br', label: 'Alt+r', action: { type: 'request_pair_code' }, contexts: ['connect', 'connect_menu'] },
   { sequence: '\t', label: 'Tab', action: { type: 'cycle_agent' }, contexts: ['chat'] },

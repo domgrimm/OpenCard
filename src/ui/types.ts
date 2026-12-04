@@ -94,6 +94,12 @@ export interface SessionsViewState {
   readonly filtering?: boolean;
   /** Session count before filtering. */
   readonly totalCount?: number;
+  /** New title being typed for the selected session (rename mode). */
+  readonly rename?: string;
+  /** Title of the session awaiting delete confirmation. */
+  readonly confirmDelete?: string;
+  /** One-line result of the last rename/archive/delete. */
+  readonly notice?: string;
   readonly modelLabel?: string;
   readonly agentLabel?: string;
 }

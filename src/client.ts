@@ -336,6 +336,7 @@ export interface OpenCardClient {
     create: (input?: SessionCreateInput, requestOptions?: RequestOptions) => Promise<SessionInfo>;
     get: (input: SessionGetInput, requestOptions?: RequestOptions) => Promise<SessionInfo>;
     remove: (input: SessionRemoveInput, requestOptions?: RequestOptions) => Promise<void>;
+    update: OpenCodeClient["session"]["update"];
     prompt: (input: SessionPromptInput, requestOptions?: RequestOptions) => Promise<SessionInboxUser>;
     interrupt: (
       input: SessionInterruptInput,
@@ -486,6 +487,7 @@ export function createOpenCardClient(options: CreateOpenCardClientOptions): Open
       create: (input, requestOptions) => raw.session.create(input, requestOptions),
       get: (input, requestOptions) => raw.session.get(input, requestOptions),
       remove: (input, requestOptions) => raw.session.remove(input, requestOptions),
+      update: (input, requestOptions) => raw.session.update(input, requestOptions),
       prompt: (input, requestOptions) => raw.session.prompt(input, requestOptions),
       interrupt: (input, requestOptions) => raw.session.interrupt(input, requestOptions),
       switchModel: (input, requestOptions) => raw.session.switchModel(input, requestOptions),

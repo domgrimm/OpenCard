@@ -4,7 +4,7 @@ import type { SessionInfo } from '@opencode/client';
 import { createDefaultGuiState, getGuiKeyContext, renderGuiFrame } from '../renderer.ts';
 import { GUI_THEME } from '../types.ts';
 import { buildKeySheet, formatKeycapLabel } from './help.ts';
-import { groupProjectsByFolder } from './projects.ts';
+import { groupProjectsByFolder, projectRowLayout, visibleProjects } from './projects.ts';
 import {
   compactDirectory,
   orderSessionItems,
@@ -103,4 +103,24 @@ test('projects group by folder: one row per folder, every record id kept, newest
     ['OpenCard app', 'git-new', ['git-new', 'git-old', 'pre-git'], 300],
     ['RPlay', 'rplay', ['rplay'], 200],
   ]);
+});
+
+test('Projects show recent ones (and any waiting); older ones sit behind a toggle; / searches all', () => {
+  const day = 24 * 60 * 60 * 1000;
+  const now = 100 * day;
+  const p = (name: string, ageDays: number, waiting = 0) => ({
+    id: name, ids: [name], name, directory: `/home/me/${name}`, activeAt: now - ageDays * day, waiting,
+  });
+  const all = [p('fresh', 1), p('month', 29), p('stale', 45), p('stale-but-waiting', 90, 1), p('ancient', 400)];
+  const recent = visibleProjects(all, { nowMs: now, showOlder: false, filter: '' });
+  assert.deepEqual(recent.items.map((r) => r.name), ['fresh', 'month', 'stale-but-waiting']);
+  assert.equal(recent.olderCount, 2);
+  assert.deepEqual(projectRowLayout(3, 2), { toggleRow: 3, allRow: 4, rowCount: 5 });
+  assert.equal(visibleProjects(all, { nowMs: now, showOlder: true, filter: '' }).items.length, 5);
+  const found = visibleProjects(all, { nowMs: now, showOlder: false, filter: 'ANC' });
+  assert.deepEqual([found.items.map((r) => r.name), found.olderCount], [['ancient'], 0], 'filter searches old ones too');
+  assert.deepEqual(visibleProjects(all, { nowMs: now, showOlder: false, filter: 'me/sta' }).items.map((r) => r.name), ['stale', 'stale-but-waiting']);
+  const allOld = visibleProjects([p('a', 50), p('b', 60)], { nowMs: now, showOlder: false, filter: '' });
+  assert.deepEqual([allOld.items.length, allOld.olderCount], [2, 0], 'nothing recent: list everything, no toggle');
+  assert.deepEqual(projectRowLayout(2, 0), { toggleRow: -1, allRow: 2, rowCount: 3 });
 });

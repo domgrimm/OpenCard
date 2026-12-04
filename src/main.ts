@@ -68,7 +68,12 @@ import {
   normalizeServerUrl,
 } from './gui/views/connect.ts';
 import { applyServersKeyAction, formatServerDetails } from './gui/views/servers.ts';
-import { PROJECTS_VISIBLE_ROWS, groupProjectsByFolder } from './gui/views/projects.ts';
+import {
+  PROJECTS_VISIBLE_ROWS,
+  groupProjectsByFolder,
+  projectRowLayout,
+  visibleProjects,
+} from './gui/views/projects.ts';
 import { PICKER_VISIBLE_ROWS } from './gui/views/chat.ts';
 import {
   SESSIONS_VISIBLE_ROWS,
@@ -1396,6 +1401,18 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   let projectScrollOffset = 0;
   /** Project whose sessions are listed; undefined = all sessions. */
   let currentProject: ProjectListItem | undefined;
+  let projectShowOlder = false;
+  let projectFilter = '';
+  let projectFiltering = false;
+
+  function projectRows() {
+    const rows = visibleProjects(projectsData, {
+      nowMs: Date.now(),
+      showOlder: projectShowOlder,
+      filter: projectFilter,
+    });
+    return { ...rows, layout: projectRowLayout(rows.items.length, rows.olderCount) };
+  }
 
   let modelsData: ModelInfo[] = [];
   let defaultModel: ModelInfo | null = null;
@@ -1423,6 +1440,12 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   let helpOpen = false;
   let sessionFilter = '';
   let sessionFiltering = false;
+  /** Rename in progress: the session and the title being typed. */
+  let sessionRename: { id: string; text: string } | undefined;
+  /** Session awaiting `y` to delete. */
+  let sessionDeleteId: string | undefined;
+  /** Result of the last rename/archive/delete, cleared by the next key. */
+  let sessionsNotice: string | undefined;
   // Selection follows a session id because waiting sessions re-sort to the top live.
   let sessionSelectedId: string | undefined;
   // Pending permission/form per session from one-shot lists on navigation (never polled).
@@ -1571,13 +1594,21 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       profileName: activeProfileName,
       ...(serverInfoLabel !== undefined ? { serverInfoLabel } : {}),
       connect: connectState,
-      projects: {
-        items: projectsData,
-        selectedIndex: projectSelectedIndex,
-        scrollOffset: projectScrollOffset,
-        loading: projectsLoading,
-        ...(projectsError !== undefined ? { error: projectsError } : {}),
-      },
+      projects: (() => {
+        const rows = projectRows();
+        return {
+          items: rows.items,
+          selectedIndex: projectSelectedIndex,
+          scrollOffset: projectScrollOffset,
+          loading: projectsLoading,
+          ...(projectsError !== undefined ? { error: projectsError } : {}),
+          olderCount: rows.olderCount,
+          showingOlder: projectShowOlder,
+          ...(projectFilter ? { filter: projectFilter } : {}),
+          ...(projectFiltering ? { filtering: true } : {}),
+          totalCount: projectsData.length,
+        };
+      })(),
       sessions: {
         profileName: activeProfileName,
         ...(activeProfileTarget !== undefined
@@ -1598,6 +1629,11 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         totalCount: sessionsData.length,
         ...(sessionFilter ? { filter: sessionFilter } : {}),
         ...(sessionFiltering ? { filtering: true } : {}),
+        ...(sessionRename ? { rename: sessionRename.text } : {}),
+        ...(sessionDeleteId
+          ? { confirmDelete: sessionTitleFor(sessionsData.find((s) => s.id === sessionDeleteId)) }
+          : {}),
+        ...(sessionsNotice ? { notice: sessionsNotice } : {}),
         ...(sessionsModelLabel() ? { modelLabel: sessionsModelLabel() } : {}),
         ...(sessionsAgentLabel() ? { agentLabel: sessionsAgentLabel() } : {}),
       },
@@ -1807,6 +1843,9 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     projectSelectedIndex = 0;
     projectScrollOffset = 0;
     currentProject = undefined;
+    projectShowOlder = false;
+    projectFilter = '';
+    projectFiltering = false;
   }
 
   async function switchToConnect(errorMessage?: string): Promise<void> {
@@ -1841,6 +1880,9 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     helpOpen = false;
     sessionFilter = '';
     sessionFiltering = false;
+    sessionRename = undefined;
+    sessionDeleteId = undefined;
+    sessionsNotice = undefined;
     pendingBySession = new Map();
     resolvedPermissionIds.clear();
     resolvedFormIds.clear();
@@ -1886,11 +1928,12 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       const counts = new Map(waiting);
       projectsData = items.map((p) => (counts.has(p.id) ? { ...p, waiting: counts.get(p.id) } : p));
       projectsError = undefined;
+      const rows = projectRows();
       if (currentProject) {
-        const idx = projectsData.findIndex((p) => p.directory === currentProject!.directory);
+        const idx = rows.items.findIndex((p) => p.directory === currentProject!.directory);
         if (idx >= 0) projectSelectedIndex = idx;
       }
-      projectSelectedIndex = Math.min(projectSelectedIndex, projectsData.length);
+      projectSelectedIndex = Math.min(projectSelectedIndex, rows.layout.rowCount - 1);
     } catch (err) {
       if (stopped || activeClient !== targetClient) return;
       projectsError = getErrorMessage(err);
@@ -1900,7 +1943,7 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
   }
 
   function moveProjectSelection(index: number): void {
-    const rows = projectsData.length + 1;
+    const rows = projectRows().layout.rowCount;
     projectSelectedIndex = Math.max(0, Math.min(index, rows - 1));
     projectScrollOffset = computeListScrollOffset(
       projectSelectedIndex,
@@ -1925,12 +1968,22 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     if (view === 'projects' && !stopped) render();
   }
 
-  /** Open the sessions of the project at `index` (the row after the last project = all sessions). */
+  /** Open the row at `index`: a project, the older-projects toggle, or all sessions. */
   async function openProject(index: number): Promise<void> {
     const currentClient = activeClient;
-    if (!currentClient || index < 0 || index > projectsData.length) return;
+    const rows = projectRows();
+    if (!currentClient || index < 0 || index >= rows.layout.rowCount) return;
+    if (index === rows.layout.toggleRow) {
+      projectShowOlder = !projectShowOlder;
+      // The toggle row moves below the newly shown projects; keep it selected.
+      moveProjectSelection(projectRows().layout.toggleRow);
+      render();
+      return;
+    }
     moveProjectSelection(index);
-    currentProject = projectsData[index];
+    currentProject = rows.items[index];
+    projectFilter = '';
+    projectFiltering = false;
     view = 'sessions';
     sessionsData = [];
     sessionSelectedIndex = 0;
@@ -1959,14 +2012,22 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         render();
         return;
       case 'select_option':
-        await openProject(action.index);
+        if (action.index < projectRows().items.length) await openProject(action.index);
         return;
       case 'submit':
         await openProject(projectSelectedIndex);
         return;
-      case 'new_session':
-        currentProject = projectsData[projectSelectedIndex];
+      case 'new_session': {
+        const rows = projectRows();
+        if (projectSelectedIndex === rows.layout.toggleRow) return;
+        currentProject = rows.items[projectSelectedIndex];
         await createAndOpenSession();
+        return;
+      }
+      case 'filter':
+        // shortcut: --display tui has no Projects screen, so this is GUI-only like the sessions filter.
+        projectFiltering = true;
+        render();
         return;
       case 'retry':
         if (activeClient) {
@@ -1975,6 +2036,12 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
         }
         return;
       case 'back':
+        if (projectFilter) {
+          projectFilter = '';
+          moveProjectSelection(0);
+          render();
+          return;
+        }
         await switchToConnect();
         return;
       case 'interrupt':
@@ -1985,13 +2052,45 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     }
   }
 
+  /** `/` filter on Projects: keys arrive in the picker context so letters type into the query. */
+  async function handleProjectsFilterAction(action: KeyAction): Promise<void> {
+    switch (action.type) {
+      case 'back':
+      case 'interrupt':
+        projectFiltering = false;
+        projectFilter = '';
+        moveProjectSelection(0);
+        render();
+        return;
+      case 'submit':
+      case 'select_option':
+        projectFiltering = false;
+        await handleProjectsAction(action);
+        return;
+      case 'nav_up':
+      case 'nav_down':
+      case 'scroll_up':
+      case 'scroll_down':
+        await handleProjectsAction(action);
+        return;
+      default: {
+        if (action.type === 'newline') return;
+        const edited = editPromptBuffer(projectFilter, projectFilter.length, action);
+        if (!edited) return;
+        projectFilter = edited.text;
+        moveProjectSelection(0);
+        render();
+      }
+    }
+  }
+
   async function loadInitialServerData(
     targetClient: OpenCardClient,
     initialSessionID?: string,
   ): Promise<void> {
     const [sessionsRes, modelsRes, defaultModelRes, agentsRes] =
       await Promise.allSettled([
-        targetClient.session.list(),
+        targetClient.session.list({ archived: 'false' }),
         targetClient.model.list(),
         targetClient.model.default(),
         targetClient.agent.list(),
@@ -2721,8 +2820,11 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     targetClient: OpenCardClient,
     project: ProjectListItem | undefined,
   ): Promise<SessionInfo[]> {
-    if (!project) return [...(await targetClient.session.list()).data];
-    const pages = await Promise.all(project.ids.map((id) => targetClient.session.list({ project: id })));
+    // Archived sessions stay on the server but leave the list.
+    if (!project) return [...(await targetClient.session.list({ archived: 'false' })).data];
+    const pages = await Promise.all(
+      project.ids.map((id) => targetClient.session.list({ project: id, archived: 'false' })),
+    );
     const seen = new Set<string>();
     return pages
       .flatMap((page) => page.data)
@@ -3172,9 +3274,84 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
     );
   }
 
+  function sessionTitleFor(session: SessionInfo | undefined): string {
+    return session?.title?.trim() || session?.id || '';
+  }
+
+  /** Apply a rename, archive or delete on the server, then refresh the list. */
+  async function changeSession(
+    session: SessionInfo,
+    change: 'archive' | 'delete' | { title: string },
+  ): Promise<void> {
+    const currentClient = activeClient;
+    if (!currentClient) return;
+    const name = sessionTitleFor(session);
+    try {
+      if (change === 'delete' || change === 'archive') {
+        if (session.id === activeSessionId) {
+          await stopActiveSync();
+          activeSessionId = undefined;
+        }
+        if (change === 'delete') await currentClient.session.remove({ sessionID: session.id });
+        else await currentClient.session.update({ sessionID: session.id, archived: true });
+        sessionsNotice = change === 'delete' ? `Deleted "${name}"` : `Archived "${name}"`;
+      } else {
+        await currentClient.session.update({ sessionID: session.id, title: change.title });
+        sessionsNotice = `Renamed to "${change.title}"`;
+      }
+      if (stopped || activeClient !== currentClient) return;
+      await refreshSessionsList();
+    } catch (err) {
+      if (stopped || activeClient !== currentClient) return;
+      sessionsError = getErrorMessage(err);
+    }
+    render();
+  }
+
+  /** Rename mode: keys arrive in the picker context so letters type into the title. */
+  async function handleSessionRenameAction(action: KeyAction): Promise<void> {
+    const rename = sessionRename;
+    if (!rename) return;
+    switch (action.type) {
+      case 'back':
+      case 'interrupt':
+        sessionRename = undefined;
+        render();
+        return;
+      case 'submit': {
+        sessionRename = undefined;
+        const title = rename.text.trim();
+        const session = sessionsData.find((s) => s.id === rename.id);
+        if (title && session && title !== session.title) await changeSession(session, { title });
+        else render();
+        return;
+      }
+      default: {
+        if (action.type === 'newline') return;
+        const edited = editPromptBuffer(rename.text, rename.text.length, action);
+        if (!edited) return;
+        sessionRename = { ...rename, text: edited.text.slice(0, 120) };
+        render();
+      }
+    }
+  }
+
   async function handleSessionsAction(action: KeyAction): Promise<void> {
     const visible = syncSessionSelection(buildSessionListItems());
     const count = visible.length;
+    sessionsNotice = undefined;
+
+    if (sessionDeleteId) {
+      // Only the shown key confirms; a habitual ⏎ must never delete.
+      const target = sessionsData.find((s) => s.id === sessionDeleteId);
+      sessionDeleteId = undefined;
+      if (target && action.type === 'input' && (action.text === 'y' || action.text === 'Y')) {
+        await changeSession(target, 'delete');
+      } else {
+        render();
+      }
+      return;
+    }
 
     switch (action.type) {
       case 'nav_up':
@@ -3213,6 +3390,27 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       case 'new_session':
         await createAndOpenSession();
         return;
+      // shortcut: rename/archive/delete are drawn by the pixel GUI only; --display tui ignores them.
+      case 'edit_item': {
+        const target = visible[sessionSelectedIndex]?.session;
+        if (!displayBackend || !target) return;
+        sessionRename = { id: target.id, text: target.title ?? '' };
+        render();
+        return;
+      }
+      case 'archive_item': {
+        const target = visible[sessionSelectedIndex]?.session;
+        if (!displayBackend || !target) return;
+        await changeSession(target, 'archive');
+        return;
+      }
+      case 'delete_item': {
+        const target = visible[sessionSelectedIndex]?.session;
+        if (!displayBackend || !target) return;
+        sessionDeleteId = target.id;
+        render();
+        return;
+      }
       case 'filter':
         // shortcut: --display tui doesn't draw the filter line, so `/` is GUI-only; add it to src/ui/views/sessions.ts to enable.
         if (!displayBackend) return;
@@ -3492,8 +3690,12 @@ export function createOpenCardApp(options: OpenCardAppOptions): OpenCardApp {
       case 'picker':
         if (pickerState) {
           await handlePickerAction(action);
+        } else if (view === 'sessions' && sessionRename) {
+          await handleSessionRenameAction(action);
         } else if (view === 'sessions' && sessionFiltering) {
           await handleSessionsFilterAction(action);
+        } else if (view === 'projects' && projectFiltering) {
+          await handleProjectsFilterAction(action);
         }
         return;
       case 'permission':

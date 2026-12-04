@@ -94,11 +94,21 @@ export interface ProjectListItem {
 
 /** Projects screen state; `selectedIndex === items.length` is the "All sessions" row. */
 export interface ProjectsViewState {
+  /** Rows shown (recent, all, or filter matches). */
   readonly items: readonly ProjectListItem[];
   readonly selectedIndex: number;
   readonly scrollOffset: number;
   readonly loading?: boolean;
   readonly error?: string;
+  /** Projects with no recent activity; > 0 adds a show/hide row. */
+  readonly olderCount?: number;
+  readonly showingOlder?: boolean;
+  /** Name/path filter text (items are already filtered). */
+  readonly filter?: string;
+  /** True while `/` filter input has focus. */
+  readonly filtering?: boolean;
+  /** Project count before hiding and filtering. */
+  readonly totalCount?: number;
 }
 
 /** Payload received by the paste bridge, awaiting on-device confirmation. */
