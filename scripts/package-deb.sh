@@ -19,7 +19,15 @@ DEB_VERSION="${VERSION}-${REVISION}"
 [[ -n "$VERSION" ]] || { echo "package-deb: no version in app-builder.json" >&2; exit 1; }
 
 # The Store reads the maintainer from the package; default to your git identity.
-MAINTAINER="${MAINTAINER:-$(git config user.name) <$(git config user.email)>}"
+if [[ -z "${MAINTAINER:-}" ]]; then
+  GIT_NAME="$(git config user.name || true)"
+  GIT_EMAIL="$(git config user.email || true)"
+  if [[ -n "$GIT_NAME" && -n "$GIT_EMAIL" ]]; then
+    MAINTAINER="$GIT_NAME <$GIT_EMAIL>"
+  else
+    MAINTAINER="OpenCard Maintainers <noreply@github.com>"
+  fi
+fi
 
 BUILD="$ROOT/build/deb"
 STAGE="$BUILD/root"

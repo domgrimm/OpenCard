@@ -1,0 +1,170 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: 'Debian package revision'
+        required: false
+        default: '1'
+      prerelease:
+        description: 'Mark GitHub Release as prerelease'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.3.14'
+
+      - name: Install dependencies
+        run: bun install
+
+      - name: Run unit tests
+        run: bun test
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_VERSION="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' app-builder.json | head -n1)"
+          PKG_VERSION="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' package.json | head -n1)"
+          if [[ -z "$APP_VERSION" ]]; then
+            echo "Missing version in app-builder.json" >&2
+            exit 1
+          fi
+          if [[ "$APP_VERSION" != "$PKG_VERSION" ]]; then
+            echo "Version mismatch: app-builder.json ($APP_VERSION) != package.json ($PKG_VERSION)" >&2
+            exit 1
+          fi
+
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TAG_BODY="${TAG#v}"
+            if [[ "$TAG_BODY" =~ ^(.+)-([0-9]+)$ ]]; then
+              TAG_VERSION="${BASH_REMATCH[1]}"
+              REVISION="${BASH_REMATCH[2]}"
+            else
+              TAG_VERSION="$TAG_BODY"
+              REVISION="1"
+            fi
+            if [[ "$TAG_VERSION" != "$APP_VERSION" ]]; then
+              echo "Tag version ($TAG_VERSION from $TAG) does not match app-builder.json ($APP_VERSION)" >&2
+              exit 1
+            fi
+            if [[ "$TAG_VERSION" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          else
+            REVISION="${{ inputs.revision }}"
+            if [[ ! "$REVISION" =~ ^[0-9]+$ ]]; then
+              echo "Invalid Debian revision: $REVISION" >&2
+              exit 1
+            fi
+            if [[ "$REVISION" == "1" ]]; then
+              TAG="v${APP_VERSION}"
+            else
+              TAG="v${APP_VERSION}-${REVISION}"
+            fi
+            PRERELEASE="${{ inputs.prerelease }}"
+          fi
+
+          DEB_NAME="opencard_${APP_VERSION}-${REVISION}_arm64.deb"
+          {
+            echo "tag=$TAG"
+            echo "version=$APP_VERSION"
+            echo "revision=$REVISION"
+            echo "prerelease=$PRERELEASE"
+            echo "deb_name=$DEB_NAME"
+            echo "deb_path=dist/$DEB_NAME"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build arm64 .deb package
+        env:
+          REVISION: ${{ steps.meta.outputs.revision }}
+          MAINTAINER: Dom <dom@grimm.au>
+        run: scripts/package-deb.sh
+
+      - name: Verify .deb package
+        env:
+          DEB_PATH: ${{ steps.meta.outputs.deb_path }}
+        run: |
+          set -euo pipefail
+          test -f "$DEB_PATH"
+          dpkg-deb --info "$DEB_PATH"
+          dpkg-deb --contents "$DEB_PATH"
+
+          ARCH="$(dpkg-deb --field "$DEB_PATH" Architecture)"
+          if [[ "$ARCH" != "arm64" ]]; then
+            echo "Expected Architecture=arm64, got: $ARCH" >&2
+            exit 1
+          fi
+
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          dpkg-deb --extract "$DEB_PATH" "$TMPDIR"
+          test -x "$TMPDIR/usr/bin/opencard"
+          test -f "$TMPDIR/usr/share/APPLaunch/applications/opencard.desktop"
+          test -f "$TMPDIR/usr/share/APPLaunch/share/images/opencard.png"
+          FILE_INFO="$(file "$TMPDIR/usr/bin/opencard")"
+          echo "$FILE_INFO"
+          if [[ "$FILE_INFO" != *"ARM aarch64"* ]]; then
+            echo "Expected ARM aarch64 binary, got: $FILE_INFO" >&2
+            exit 1
+          fi
+
+      - name: Generate SHA256SUMS
+        env:
+          DEB_NAME: ${{ steps.meta.outputs.deb_name }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum "$DEB_NAME" > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          DEB_PATH: ${{ steps.meta.outputs.deb_path }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DEB_PATH" dist/SHA256SUMS --clobber
+          else
+            ARGS=(
+              "$TAG"
+              "$DEB_PATH"
+              dist/SHA256SUMS
+              --target "$GITHUB_SHA"
+              --title "OpenCard $TAG"
+              --generate-notes
+            )
+            if [[ "$PRERELEASE" == "true" ]]; then
+              ARGS+=(--prerelease)
+            fi
+            gh release create "${ARGS[@]}"
+          fi

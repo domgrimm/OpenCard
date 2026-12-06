@@ -49,6 +49,34 @@ permissions and model calls all stay on the server.
 OpenCard is a home-screen app: an arm64 `.deb` that adds an **OpenCard** icon to
 the stock launcher and reads the built-in keyboard directly.
 
+### From a GitHub Release (recommended)
+
+Run this on your Cardputer (over SSH or in a terminal) to download and install
+the latest `.deb` from [Releases](https://github.com/domgrimm/OpenCard/releases/latest):
+
+```sh
+DEB_URL=$(curl -fsSL https://api.github.com/repos/domgrimm/OpenCard/releases/latest | grep -o 'https://[^"]*arm64\.deb' | head -n1)
+curl -fsSL "$DEB_URL" -o /tmp/opencard_arm64.deb
+sudo dpkg -i /tmp/opencard_arm64.deb
+rm -f /tmp/opencard_arm64.deb
+systemctl --user restart APPLaunch.service
+```
+
+Or download `opencard_<version>-1_arm64.deb` from the
+[Releases](https://github.com/domgrimm/OpenCard/releases/latest) page on your
+computer (each release also includes `SHA256SUMS`), copy it to the device, and
+install it:
+
+```sh
+scp ~/Downloads/opencard_*_arm64.deb cardputer:
+ssh cardputer 'sudo dpkg -i opencard_*_arm64.deb && systemctl --user restart APPLaunch.service'
+```
+
+Re-running the same commands upgrades in place and stops any running OpenCard
+instance automatically.
+
+### Build the package yourself
+
 ```sh
 scripts/package-deb.sh                 # cross-compiles and writes dist/opencard_<version>-1_arm64.deb
 scp dist/opencard_*_arm64.deb cardputer:
